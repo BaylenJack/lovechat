@@ -1,29 +1,46 @@
-// 服务端 — 双人微信风格聊天
-// 功能: 文字/图片/文件/语音条消息、WebRTC 音频信令、通话控制、消息持久化
-// 稳定性: 消息服务端中转(不依赖 P2P 直连), 断线重连凭 token 认领身份
+// 服务端 — 好友制双人聊天
+// 身份: 首次进入分配 6 位数字 ID, 凭设备 token 认领
+// 关系: 按 ID 添加好友(请求/同意), 好友之间一对一会话, 不再依赖房间
+// 传输: WebSocket(消息/信令) + HTTP(文件上传下载)
 
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { v4 as uuidv4 } from 'uuid';
+
+const uuidv4 = randomUUID;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const PORT = process.env.PORT || 8100;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, '..', 'data', 'messages.json');
+const FILES_DIR = path.join(__dirname, '..', 'data', 'files');
 const MAX_MSG = 5 * 1024 * 1024; // 单条消息 5MB 上限
-const MAX_HISTORY = 500; // 保留最近 500 条消息
+const MAX_UPLOAD = 10 * 1024 * 1024; // 上传上限 10MB
+const MAX_CONV_HISTORY = 300; // 每个会话保留最近 300 条
+const MAX_MOMENTS = 100; // 每个会话保留最近 100 条动态
+const MAX_FRIENDS = 200;
 
 // ---------- 持久化 ----------
-const store = { rooms: {} }; // roomId -> { messages: [], users: {} }
+// users: userId -> { id, name, avatar, createdAt, lastSeen, friends[], incoming[], outgoing[], unread{} }
+// keys:  sha256(设备 token) -> userId
+// convs: "小id_大id" -> { messages[], moments[] }
+// rooms: 旧版房间数据, 只保留不再使用(迁移时原样留在存档里, 不销毁)
+const store = { users: {}, keys: {}, convs: {}, rooms: {} };
 
 try {
   if (fs.existsSync(DATA_FILE)) {
-    Object.assign(store, JSON.parse(fs.readFileSync(DATA_FILE, 'utf8')));
-    console.log(`[store] 已恢复 ${Object.keys(store.rooms).length} 个房间`);
+    const raw = JSON.parse(fs.readFileSync(DATA_FILE, 'utf8'));
+    Object.assign(store, raw || {});
+    store.users = store.users || {};
+    store.keys = store.keys || {};
+    store.convs = store.convs || {};
+    store.rooms = store.rooms || {};
+    const legacyRooms = Object.keys(store.rooms).length;
+    console.log(`[store] 已恢复 ${Object.keys(store.users).length} 个用户 / ${Object.keys(store.convs).length} 个会话` +
+      (legacyRooms ? ` (另有 ${legacyRooms} 个旧版房间数据, 已保留但不再使用)` : ''));
   }
 } catch (e) {
   console.error('[store] 存档损坏, 从空白开始:', e.message);
@@ -76,10 +93,6 @@ const MIME = {
 };
 
 const server = http.createServer();
-
-// 文件上传(图片/文件走 HTTP, 不走 WS 消息) ----------
-const FILES_DIR = path.join(__dirname, '..', 'data', 'files');
-const MAX_UPLOAD = 10 * 1024 * 1024; // 上传上限 10MB
 
 function saveFile(buf, ext) {
   fs.mkdirSync(FILES_DIR, { recursive: true });
@@ -156,212 +169,428 @@ server.on('request', (req, res) => {
 
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ server, maxPayload: MAX_MSG });
-const rooms = new Map(); // roomId -> Set<ws>
-const clients = new Map(); // ws -> { roomId, token, name }
-
-function roomClients(roomId) {
-  let s = rooms.get(roomId);
-  if (!s) { s = new Set(); rooms.set(roomId, s); }
-  return s;
-}
+const sockets = new Map(); // ws -> { userId }
+const userSockets = new Map(); // userId -> Set<ws>
 
 function send(ws, type, payload = {}) {
-  if (ws.readyState !== ws.OPEN) return;
+  if (ws.readyState !== WebSocket.OPEN) return;
   try { ws.send(JSON.stringify({ type, ...payload })); } catch {}
 }
 
-function broadcast(roomId, type, payload, exceptWs = null) {
-  for (const ws of roomClients(roomId)) {
-    if (ws === exceptWs || ws.readyState !== ws.OPEN) continue;
-    send(ws, type, payload);
-  }
+// 投递给某个用户的全部连接(手机+电脑可同时在线)
+function deliver(userId, type, payload = {}) {
+  const set = userSockets.get(userId);
+  if (!set) return false;
+  for (const ws of set) send(ws, type, payload);
+  return set.size > 0;
 }
 
-function broadcastPresence(roomId) {
-  const online = [...roomClients(roomId)].filter((w) => w.readyState === WebSocket.OPEN).map((w) => clients.get(w)?.name).filter(Boolean);
-  broadcast(roomId, 'presence', { online });
-}
+const isOnline = (id) => (userSockets.get(id)?.size || 0) > 0;
 
-function persistMessage(roomId, msg) {
-  const room = store.rooms[roomId] || (store.rooms[roomId] = { messages: [], users: {} });
-  if (!room.users) room.users = {}; // 兼容旧房间数据(恢复时无 users 字段)
-  room.messages.push(msg);
-  if (room.messages.length > MAX_HISTORY) room.messages.splice(0, room.messages.length - MAX_HISTORY);
-  markDirty();
-}
-
+const sha = (s) => createHash('sha256').update(s).digest('hex');
 const validToken = (t) => typeof t === 'string' && /^[A-Za-z0-9_-]{8,64}$/.test(t);
-const validRoom = (r) => typeof r === 'string' && /^[A-Za-z0-9_-]{1,32}$/.test(r);
+const validId = (id) => typeof id === 'string' && /^[1-9]\d{5}$/.test(id);
+const validUrl = (u) => typeof u === 'string' && /^\/api\/file\/[\w.-]+$/.test(u);
+const clip = (s, n) => (typeof s === 'string' ? s.trim().slice(0, n) : '');
 
-// 密码哈希 — 只存哈希不存明文 (sha256(password + roomId))
-const hashPass = (pw, roomId) => createHash('sha256').update(pw + '@' + roomId).digest('hex');
+// 6 位数字 ID — 100000~999999, 不可与已有用户重复
+function newUserId() {
+  for (let i = 0; i < 200; i++) {
+    const id = String(randomInt(100000, 1000000));
+    if (!store.users[id]) return id;
+  }
+  // 极端情况(几乎占满)兜底: 顺序找空位
+  for (let id = 100000; id < 1000000; id++) {
+    if (!store.users[String(id)]) return String(id);
+  }
+  throw new Error('用户 ID 已耗尽');
+}
+
+const convKey = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
+
+function convOf(a, b, create = false) {
+  const k = convKey(a, b);
+  let c = store.convs[k];
+  if (!c && create) c = store.convs[k] = { messages: [], moments: [] };
+  if (c) { c.messages = c.messages || []; c.moments = c.moments || []; }
+  return c;
+}
+
+const profileOf = (u) => ({ id: u.id, name: u.name, avatar: u.avatar || '' });
+const isFriend = (u, id) => Array.isArray(u.friends) && u.friends.includes(id);
+
+function lastMessage(a, b) {
+  const c = store.convs[convKey(a, b)];
+  if (!c || !c.messages || !c.messages.length) return null;
+  const m = c.messages[c.messages.length - 1];
+  return {
+    kind: m.kind,
+    text: m.kind === 'text' ? m.text.slice(0, 40) : m.kind === 'voice' ? '[语音]' : m.kind === 'image' ? '[图片]' : '[文件]',
+    at: m.at,
+    mine: m.from === a,
+  };
+}
+
+// 好友列表 + 待处理好友请求(任何关系变化都整包下发, 前端无需增量合并)
+function socialPayload(userId) {
+  const u = store.users[userId];
+  if (!u) return { friends: [], requests: [] };
+  const friends = (u.friends || [])
+    .map((id) => store.users[id])
+    .filter(Boolean)
+    .map((f) => ({
+      ...profileOf(f),
+      online: isOnline(f.id),
+      unread: (u.unread || {})[f.id] || 0,
+      last: lastMessage(u.id, f.id),
+    }))
+    .sort((x, y) => (y.last?.at || 0) - (x.last?.at || 0) || x.id.localeCompare(y.id));
+  const requests = (u.incoming || [])
+    .map((r) => {
+      const from = store.users[r.from];
+      return from ? { ...profileOf(from), at: r.at, online: isOnline(from.id) } : null;
+    })
+    .filter(Boolean);
+  return { friends, requests };
+}
+
+function pushSocial(userId) {
+  deliver(userId, 'socialUpdate', socialPayload(userId));
+}
+
+// 好友可见的资料/在线状态变化
+function pushSocialToFriends(userId) {
+  const u = store.users[userId];
+  if (!u) return;
+  for (const fid of u.friends || []) if (store.users[fid]) pushSocial(fid);
+}
 
 wss.on('connection', (ws) => {
   ws.isAlive = true;
-  clients.set(ws, {});
+  sockets.set(ws, {});
   ws.on('pong', () => { ws.isAlive = true; });
 
   ws.on('message', (raw) => {
     let msg;
     try { msg = JSON.parse(raw.toString()); } catch { return send(ws, 'error', { error: '消息格式错误' }); }
     if (!msg || typeof msg.type !== 'string') return;
-    try { handle(ws, msg); } catch (e) { console.error('[ws] 处理出错:', e); send(ws, 'error', { error: '服务器处理出错' }); }  });
+    try { handle(ws, msg); } catch (e) {
+      console.error('[ws] 处理出错:', e);
+      send(ws, 'error', { error: '服务器处理出错' });
+    }
+  });
 
   ws.on('close', () => {
-    const info = clients.get(ws);
-    if (info.roomId) {
-      roomClients(info.roomId).delete(ws);
-      if (roomClients(info.roomId).size === 0) rooms.delete(info.roomId);
-      broadcastPresence(info.roomId);
+    const info = sockets.get(ws) || {};
+    sockets.delete(ws);
+    if (info.userId) {
+      const set = userSockets.get(info.userId);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) {
+          userSockets.delete(info.userId);
+          const u = store.users[info.userId];
+          if (u) { u.lastSeen = Date.now(); markDirty(); }
+          pushSocialToFriends(info.userId); // 下线广播
+        }
+      }
     }
-    clients.delete(ws);
   });
 
   ws.on('error', () => {});
 });
 
-function handle(ws, msg) {
-  const info = clients.get(ws);
+// 握手: 认领身份(首次则创建 6 位 ID)
+function doHello(ws, msg) {
+  if (!validToken(msg.token)) return send(ws, 'error', { error: '身份令牌不合法' });
+  const key = sha(msg.token);
+  let userId = store.keys[key];
+  let u = userId ? store.users[userId] : null;
 
-  if (msg.type === 'join') {
-    if (!validRoom(msg.roomId) || !validToken(msg.token)) return send(ws, 'error', { error: '参数不合法' });
-    const roomId = msg.roomId;
-    const name = typeof msg.name === 'string' ? msg.name.slice(0, 16) || '对方' : '对方';
-    const room = store.rooms[roomId] || (store.rooms[roomId] = { messages: [], users: {} });
-    // 房间密码: 首个进入者设置, 之后进入需验证
-    const password = typeof msg.password === 'string' ? msg.password.trim() : '';
-    if (room.passhash) {
-      if (!password || hashPass(password, roomId) !== room.passhash) return send(ws, 'error', { error: '密码错误' });
-    } else if (password) {
-      room.passhash = hashPass(password, roomId);
-      markDirty();
-    }
-    info.roomId = roomId;
-    info.token = msg.token;
-    info.name = name;
-    roomClients(roomId).add(ws);
-
-    send(ws, 'joined', {
-      name,
-      history: room.messages.slice(-100),
-      avatars: room.users || {},
-      moments: room.moments || [],
-    });
-    broadcastPresence(roomId);
-    return;
+  if (!u) {
+    userId = newUserId();
+    u = store.users[userId] = {
+      id: userId,
+      name: clip(msg.name, 16) || `用户${userId}`,
+      avatar: '',
+      createdAt: Date.now(),
+      lastSeen: Date.now(),
+      friends: [],
+      incoming: [],
+      outgoing: [],
+      unread: {},
+    };
+    store.keys[key] = userId;
+    markDirty();
+  } else if (clip(msg.name, 16) && clip(msg.name, 16) !== u.name) {
+    // 允许改名, 好友侧会收到资料更新
+    u.name = clip(msg.name, 16);
+    markDirty();
   }
 
-  if (!info.roomId) return send(ws, 'error', { error: '尚未加入房间' });
-  const roomId = info.roomId;
+  const info = sockets.get(ws);
+  info.userId = userId;
+  if (!userSockets.has(userId)) userSockets.set(userId, new Set());
+  userSockets.get(userId).add(ws);
+
+  send(ws, 'welcome', {
+    me: profileOf(u),
+    ...socialPayload(userId),
+    config: { maxUpload: MAX_UPLOAD },
+  });
+  pushSocialToFriends(userId); // 上线广播
+}
+
+function handle(ws, msg) {
+  const info = sockets.get(ws) || {};
+
+  if (msg.type === 'hello') return doHello(ws, msg);
+  if (msg.type === 'ping') return send(ws, 'pong', {});
+
+  const me = info.userId ? store.users[info.userId] : null;
+  if (!me) return send(ws, 'error', { error: '尚未登录' });
 
   switch (msg.type) {
+    // ---- 好友 ----
+    case 'friendRequest': {
+      const toId = msg.toId;
+      if (!validId(toId)) return send(ws, 'error', { error: '请输入 6 位数字 ID' });
+      if (toId === me.id) return send(ws, 'error', { error: '不能添加自己' });
+      const target = store.users[toId];
+      if (!target) return send(ws, 'error', { error: '该 ID 不存在' });
+      if (isFriend(me, toId)) return send(ws, 'error', { error: '对方已经是你的好友' });
+      if ((me.friends || []).length >= MAX_FRIENDS || (target.friends || []).length >= MAX_FRIENDS) {
+        return send(ws, 'error', { error: '好友数量已达上限' });
+      }
+      if ((target.incoming || []).some((r) => r.from === me.id)) {
+        return send(ws, 'error', { error: '已发送过请求，等对方同意' });
+      }
+      // 对方也在等我的同意 → 直接互加, 免去二次确认
+      if ((me.incoming || []).some((r) => r.from === toId)) {
+        return acceptFriend(me, target);
+      }
+      target.incoming = target.incoming || [];
+      target.incoming.push({ from: me.id, at: Date.now() });
+      me.outgoing = me.outgoing || [];
+      if (!me.outgoing.includes(toId)) me.outgoing.push(toId);
+      markDirty();
+      send(ws, 'friendRequestSent', { to: toId });
+      deliver(toId, 'friendRequest', { from: profileOf(me) });
+      pushSocial(toId);
+      pushSocial(me.id);
+      break;
+    }
+
+    case 'friendAccept': {
+      const fromId = msg.fromId;
+      if (!validId(fromId)) return send(ws, 'error', { error: '参数不合法' });
+      if (!(me.incoming || []).some((r) => r.from === fromId)) {
+        return send(ws, 'error', { error: '该请求已失效' });
+      }
+      const from = store.users[fromId];
+      if (!from) {
+        me.incoming = me.incoming.filter((r) => r.from !== fromId);
+        markDirty();
+        return send(ws, 'error', { error: '该用户不存在' });
+      }
+      acceptFriend(from, me);
+      break;
+    }
+
+    case 'friendReject': {
+      const fromId = msg.fromId;
+      me.incoming = (me.incoming || []).filter((r) => r.from !== fromId);
+      const other = store.users[fromId];
+      if (other) other.outgoing = (other.outgoing || []).filter((id) => id !== me.id);
+      markDirty();
+      send(ws, 'friendRequestRejected', { fromId });
+      pushSocial(me.id);
+      if (other) pushSocial(other.id);
+      break;
+    }
+
+    case 'friendRemove': {
+      const id = msg.id;
+      if (!validId(id)) return send(ws, 'error', { error: '参数不合法' });
+      me.friends = (me.friends || []).filter((f) => f !== id);
+      const other = store.users[id];
+      if (other) other.friends = (other.friends || []).filter((f) => f !== me.id);
+      markDirty();
+      pushSocial(me.id);
+      if (other) pushSocial(other.id);
+      break;
+    }
+
+    // ---- 会话 ----
+    case 'openChat': {
+      const peerId = msg.peerId;
+      if (!validId(peerId) || !isFriend(me, peerId)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      const c = convOf(me.id, peerId, true);
+      const peer = store.users[peerId];
+      if (me.unread) me.unread[peerId] = 0;
+      markDirty();
+      send(ws, 'chatOpened', {
+        peer: profileOf(peer),
+        online: isOnline(peerId),
+        messages: c.messages.slice(-200),
+        moments: c.moments.slice(-50),
+      });
+      // 未读清零同步给本人的其它设备(手机/电脑)
+      deliver(me.id, 'unreadCleared', { peerId });
+      pushSocial(me.id);
+      break;
+    }
+
+    case 'read': {
+      const peerId = msg.peerId;
+      if (!me.unread) me.unread = {};
+      if (me.unread[peerId]) {
+        me.unread[peerId] = 0;
+        markDirty();
+        pushSocial(me.id);
+      }
+      break;
+    }
+
     case 'chat': {
-      const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 2000) : '';
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      const text = clip(msg.text, 2000);
       if (!text) return;
-      const m = { id: uuidv4(), kind: 'text', text, from: info.name, at: Date.now() };
-      persistMessage(roomId, m);
-      broadcast(roomId, 'message', { message: m });
+      const m = { id: uuidv4(), from: me.id, fromName: me.name, kind: 'text', text, at: Date.now() };
+      pushMessage(me.id, to, m);
       break;
     }
 
     case 'file': {
-      // msg: { kind: 'image'|'file'|'voice', name, url?, data?(base64, voice用), mime, duration? }
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
       const kind = ['image', 'file', 'voice'].includes(msg.kind) ? msg.kind : 'file';
-      if (typeof msg.url === 'string') {
-        if (!/^\/api\/file\/[\w.-]+$/.test(msg.url)) return send(ws, 'error', { error: '文件地址不合法' });
-        const m = {
-          id: uuidv4(), kind,
-          name: typeof msg.name === 'string' ? msg.name.slice(0, 128) : 'file',
-          url: msg.url,
-          mime: typeof msg.mime === 'string' ? msg.mime.slice(0, 64) : '',
-          duration: msg.duration ? Math.min(parseInt(msg.duration, 10) || 0, 600) : 0,
-          from: info.name, at: Date.now(),
-        };
-        persistMessage(roomId, m);
-        broadcast(roomId, 'message', { message: m });
-        break;
-      }
-      // 旧格式/语音条: base64 data
-      if (typeof msg.data !== 'string' || msg.data.length > 2 * 1024 * 1024) return send(ws, 'error', { error: '文件过大' });
-      const m = {
-        id: uuidv4(), kind,
-        name: typeof msg.name === 'string' ? msg.name.slice(0, 128) : 'file',
-        data: msg.data, // base64
-        mime: typeof msg.mime === 'string' ? msg.mime.slice(0, 64) : '',
+      const base = {
+        id: uuidv4(), from: me.id, fromName: me.name, kind,
+        name: clip(msg.name, 128) || 'file',
+        mime: clip(msg.mime, 64),
         duration: msg.duration ? Math.min(parseInt(msg.duration, 10) || 0, 600) : 0,
-        from: info.name, at: Date.now(),
+        at: Date.now(),
       };
-      persistMessage(roomId, m);
-      broadcast(roomId, 'message', { message: m });
+      let m;
+      if (validUrl(msg.url)) {
+        m = { ...base, url: msg.url };
+      } else if (typeof msg.data === 'string' && msg.data.length <= 2 * 1024 * 1024) {
+        m = { ...base, data: msg.data }; // 旧格式/语音条 base64 兼容
+      } else {
+        return send(ws, 'error', { error: '文件地址不合法或文件过大' });
+      }
+      pushMessage(me.id, to, m);
       break;
     }
 
-    // ---- WebRTC 音频信令 ----
-    case 'signal': {
-      // msg: { target, signal: {type:'offer'|'answer'|'ice', sdp/ice} }
-      broadcast(roomId, 'signal', { from: info.name, signal: msg.signal }, ws);
+    case 'typing': {
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return;
+      deliver(to, 'typing', { from: me.id, fromName: me.name });
       break;
     }
 
-    case 'call': {
-      // 通话控制: invite | accept | reject | hangup
-      broadcast(roomId, 'call', { from: info.name, action: msg.action }, ws);
-      break;
-    }
-
+    // ---- 资料 ----
     case 'setAvatar': {
-      // 换头像: url 复用 /api/file/ 上传结果, 房间内广播
-      const url = typeof msg.url === 'string' ? msg.url : '';
-      if (!/^\/api\/file\/[\w.-]+$/.test(url)) return send(ws, 'error', { error: '文件地址不合法' });
-      const room = store.rooms[roomId] || (store.rooms[roomId] = { messages: [], users: {} });
-      if (!room.users) room.users = {}; // 兼容旧房间数据(恢复时无 users 字段)
-      room.users[info.name] = url;
+      if (!validUrl(msg.url)) return send(ws, 'error', { error: '文件地址不合法' });
+      me.avatar = msg.url;
       markDirty();
-      broadcast(roomId, 'avatar', { name: info.name, url });
+      send(ws, 'profileUpdate', { me: profileOf(me) });
+      pushSocialToFriends(me.id);
       break;
     }
 
+    // ---- 语音通话信令(仅好友之间, 定向投递) ----
+    case 'call': {
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      const action = ['invite', 'accept', 'reject', 'hangup', 'busy'].includes(msg.action) ? msg.action : '';
+      if (!action) return;
+      const ok = deliver(to, 'call', { from: me.id, fromName: me.name, action });
+      if (action === 'invite' && !ok) send(ws, 'callOffline', { to });
+      break;
+    }
+
+    case 'signal': {
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return;
+      deliver(to, 'signal', { from: me.id, signal: msg.signal });
+      break;
+    }
+
+    // ---- 动态(按会话隔离, 只有彼此可见) ----
     case 'moment': {
-      // 图文动态: text ≤ 1000, images ≤ 4 张
-      const text = typeof msg.text === 'string' ? msg.text.trim().slice(0, 1000) : '';
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      const text = clip(msg.text, 1000);
       const images = Array.isArray(msg.images)
-        ? msg.images.filter((u) => typeof u === 'string' && /^\/api\/file\/[\w.-]+$/.test(u)).slice(0, 4)
+        ? msg.images.filter(validUrl).slice(0, 4)
         : [];
       if (!text && images.length === 0) return;
-      const m = { id: uuidv4(), author: info.name, text, images, at: Date.now(), likes: [] };
-      const room = store.rooms[roomId] || (store.rooms[roomId] = { messages: [], users: {} });
-      room.moments = room.moments || [];
-      room.moments.push(m);
-      if (room.moments.length > 200) room.moments.splice(0, room.moments.length - 200);
+      const m = { id: uuidv4(), author: me.id, authorName: me.name, text, images, at: Date.now(), likes: [] };
+      const c = convOf(me.id, to, true);
+      c.moments.push(m);
+      if (c.moments.length > MAX_MOMENTS) c.moments.splice(0, c.moments.length - MAX_MOMENTS);
       markDirty();
-      broadcast(roomId, 'moment', { moment: m });
+      deliver(to, 'moment', { peerId: me.id, moment: m });
+      send(ws, 'moment', { peerId: to, moment: m });
       break;
     }
 
     case 'momentLike': {
-      // 点赞切换: 已赞就取消, 未赞就加入
-      const id = typeof msg.id === 'string' ? msg.id : '';
-      const room = store.rooms[roomId];
-      const moment = room && room.moments && room.moments.find((x) => x.id === id);
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return;
+      const c = store.convs[convKey(me.id, to)];
+      const moment = c && c.moments && c.moments.find((x) => x.id === msg.id);
       if (!moment) return;
-      const i = moment.likes.indexOf(info.name);
-      if (i >= 0) moment.likes.splice(i, 1); else moment.likes.push(info.name);
+      const i = moment.likes.indexOf(me.id);
+      if (i >= 0) moment.likes.splice(i, 1); else moment.likes.push(me.id);
       markDirty();
-      broadcast(roomId, 'momentUpdate', { id, likes: moment.likes });
+      deliver(to, 'momentUpdate', { peerId: me.id, id: moment.id, likes: moment.likes });
+      send(ws, 'momentUpdate', { peerId: to, id: moment.id, likes: moment.likes });
       break;
     }
-
-    case 'typing':
-      broadcast(roomId, 'typing', { from: info.name }, ws);
-      break;
-
-    case 'ping':
-      send(ws, 'pong', {});
-      break;
 
     default:
       send(ws, 'error', { error: '未知指令' });
   }
+}
+
+function acceptFriend(a, b) {
+  a.friends = a.friends || [];
+  b.friends = b.friends || [];
+  if (!a.friends.includes(b.id)) a.friends.push(b.id);
+  if (!b.friends.includes(a.id)) b.friends.push(a.id);
+  // 请求状态清理(双向)
+  a.incoming = (a.incoming || []).filter((r) => r.from !== b.id);
+  b.incoming = (b.incoming || []).filter((r) => r.from !== a.id);
+  a.outgoing = (a.outgoing || []).filter((id) => id !== b.id);
+  b.outgoing = (b.outgoing || []).filter((id) => id !== a.id);
+  convOf(a.id, b.id, true); // 先建空会话, 双方列表立刻可用
+  markDirty();
+  deliver(a.id, 'friendAdded', { user: profileOf(b) });
+  deliver(b.id, 'friendAdded', { user: profileOf(a) });
+  pushSocial(a.id);
+  pushSocial(b.id);
+}
+
+function pushMessage(fromId, toId, m) {
+  const c = convOf(fromId, toId, true);
+  c.messages.push(m);
+  if (c.messages.length > MAX_CONV_HISTORY) c.messages.splice(0, c.messages.length - MAX_CONV_HISTORY);
+  const to = store.users[toId];
+  if (to) {
+    to.unread = to.unread || {};
+    to.unread[fromId] = (to.unread[fromId] || 0) + 1;
+  }
+  markDirty();
+  // 发送方本机回显(self: true 便于多设备同步, 也只对真正发的那个 ws 去重)
+  deliver(fromId, 'message', { peerId: toId, message: m, self: true });
+  deliver(toId, 'message', { peerId: fromId, message: m });
+  pushSocial(toId); // 未读角标 + 会话预览
+  pushSocial(fromId);
 }
 
 // 心跳
@@ -386,7 +615,7 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('uncaughtException', (e) => { console.error(e); try { flushSync(); } catch {} process.exit(1); });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[server] lovechat 已启动 http://0.0.0.0:${PORT}`);
+server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+  console.log(`[server] lovechat 已启动 http://${process.env.HOST || '0.0.0.0'}:${PORT}`);
   console.log(`[server] 存档: ${DATA_FILE}`);
 });

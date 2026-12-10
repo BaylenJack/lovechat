@@ -4,16 +4,17 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0a0b1e">
+<meta name="apple-mobile-web-app-capable" content="yes">
 <title>lovechat</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23a855f7'/><stop offset='1' stop-color='%23ec4899'/></linearGradient></defs><circle cx='16' cy='16' r='13' fill='%230a0b1e'/><path d='M11 16 L14 19 L21 12' stroke='url(%23g)' stroke-width='2.5' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@1&display=swap">
-<link rel="stylesheet" href="/style.css?v=4">
+<link rel="stylesheet" href="/style.css?v=5">
 </head>
 <body>
 
-<!-- ===== 登录/进入 ===== -->
+<!-- ===== 登录 / 进入 ===== -->
 <div id="lobby" class="lobby">
   <div class="lobby-card">
     <div class="brand">
@@ -24,102 +25,170 @@
       <span class="field-label">你的名字</span>
       <input id="nameInput" class="field-input" maxlength="16" placeholder="输入你的名字" autocomplete="off">
     </label>
-    <label class="field">
-      <span class="field-label">房间名</span>
-      <input id="roomInput" class="field-input" maxlength="32" placeholder="两人约定同一个房间名" autocomplete="off">
-    </label>
-    <label class="field">
-      <span class="field-label">房间密码</span>
-      <input id="passInput" class="field-input" maxlength="64" type="password" placeholder="新房间可设置，已有房间需填写" autocomplete="off">
-    </label>
     <button id="enterBtn" class="btn-primary">进入 →</button>
-    <p class="hint">告诉对方同一个房间名和密码，你们就能在这里聊天了。</p>
+    <p class="hint">进入后会自动分配一个 6 位数字 ID，把它发给对方，就能互相加好友聊天了。</p>
   </div>
 </div>
 
-<!-- ===== 聊天主界面 ===== -->
+<!-- ===== 主界面 ===== -->
 <div id="app" class="app hidden">
-  <header class="topbar">
-    <div class="back" id="backBtn">‹</div>
-    <div class="peer">
-      <div class="peer-avatar" id="peerAvatar">?</div>
-      <div class="peer-info">
-        <div class="peer-name" id="peerName">对方</div>
-        <div class="peer-status" id="peerStatus">连接中…</div>
+
+  <!-- ========== 好友列表 ========== -->
+  <section id="friendsView" class="view">
+    <header class="topbar">
+      <button id="meBtn" class="me-chip" title="我的资料">
+        <span class="avatar me-avatar" id="myAvatar"></span>
+        <span class="me-text">
+          <span class="me-name" id="myNameLabel">我</span>
+          <span class="me-id">ID <b id="myIdLabel">------</b></span>
+        </span>
+      </button>
+      <button id="notifyBtn" class="icon-btn" title="通知">
+        <span class="ico">🔔</span><span class="dot hidden" id="notifyDot"></span>
+      </button>
+      <button id="settingsBtn" class="icon-btn" title="设置">⚙️</button>
+    </header>
+
+    <div class="add-friend">
+      <input id="addInput" class="add-input" inputmode="numeric" maxlength="6" placeholder="输入对方 6 位 ID"
+             autocomplete="off" enterkeyhint="send">
+      <button id="addBtn" class="add-btn">添加</button>
+    </div>
+
+    <div id="reqWrap" class="req-wrap hidden">
+      <div class="section-label">好友请求</div>
+      <div id="reqList" class="req-list"></div>
+    </div>
+
+    <div id="friendLabel" class="section-label">好友</div>
+    <div id="friendList" class="friend-list"></div>
+    <p class="empty-tip" id="friendEmpty">
+      还没有好友。<br>把你的 ID 发给对方，再输入对方的 ID 加一个吧。
+    </p>
+  </section>
+
+  <!-- ========== 聊天 ========== -->
+  <section id="chatView" class="view hidden">
+    <header class="topbar">
+      <div class="back" id="backBtn">‹</div>
+      <div class="peer">
+        <div class="avatar peer-avatar" id="peerAvatar"></div>
+        <div class="peer-info">
+          <div class="peer-name" id="peerName">对方</div>
+          <div class="peer-status" id="peerStatus">连接中…</div>
+        </div>
       </div>
-    </div>
-    <button id="momentsBtn" class="icon-btn" title="动态">🌙</button>
-    <button id="settingsBtn" class="icon-btn" title="设置">⚙️</button>
-    <button id="callBtn" class="icon-btn primary" title="语音通话">📞</button>
-  </header>
+      <button id="momentsBtn" class="icon-btn" title="动态">🌙</button>
+      <button id="callBtn" class="icon-btn primary" title="语音通话">📞</button>
+    </header>
 
-  <div id="msgList" class="msg-list">
-    <div class="day-divider">开始聊天吧</div>
-  </div>
+    <div id="msgList" class="msg-list"></div>
 
-  <!-- ===== 动态视图 ===== -->
-  <div id="momentsView" class="moments hidden">
-    <div class="moment-compose">
-      <textarea id="momentText" class="moment-text" maxlength="1000" rows="2" placeholder="想分享点什么…"></textarea>
-      <div id="momentPics" class="moment-pics"></div>
-      <div class="moment-actions">
-        <button id="momentPicBtn" class="btn-mini ghost">📷 加图</button>
-        <button id="momentSend" class="btn-mini">发布</button>
+    <!-- 动态 -->
+    <div id="momentsView" class="moments hidden">
+      <div class="moment-compose">
+        <textarea id="momentText" class="moment-text" maxlength="1000" rows="2" placeholder="想分享点什么…"></textarea>
+        <div id="momentPics" class="moment-pics"></div>
+        <div class="moment-actions">
+          <button id="momentPicBtn" class="btn-mini ghost">📷 加图</button>
+          <button id="momentSend" class="btn-mini">发布</button>
+        </div>
       </div>
+      <div id="momentList" class="moment-list"></div>
     </div>
-    <div id="momentList" class="moment-list"></div>
-  </div>
-  <input type="file" id="momentPicker" class="hidden" accept="image/*" multiple>
+    <input type="file" id="momentPicker" class="hidden" accept="image/*" multiple>
 
-  <footer id="inputbar" class="inputbar">
-    <button id="micBtn" class="input-btn" title="按住说话">🎤</button>
-    <button id="imgBtn" class="input-btn" title="发送照片">📷</button>
-    <button id="fileBtn" class="input-btn" title="发送文件">📎</button>
-    <button id="emojiBtn" class="input-btn" title="表情">😊</button>
-    <input id="textInput" class="text-input" type="text" placeholder="输入消息…" autocomplete="off">
-    <button id="sendBtn" class="send-btn hidden">发送</button>
+    <footer id="inputbar" class="inputbar">
+      <button id="micBtn" class="input-btn" title="按住说话">🎤</button>
+      <button id="imgBtn" class="input-btn" title="发送照片">📷</button>
+      <button id="fileBtn" class="input-btn" title="发送文件">📎</button>
+      <button id="emojiBtn" class="input-btn" title="表情">😊</button>
+      <input id="textInput" class="text-input" type="text" placeholder="输入消息…" autocomplete="off" enterkeyhint="send">
+      <button id="sendBtn" class="send-btn hidden">发送</button>
 
-    <!-- 表情面板 -->
-    <div id="emojiPanel" class="emoji-panel hidden"></div>
+      <div id="emojiPanel" class="emoji-panel hidden"></div>
 
-    <!-- 按住说话覆盖层 -->
-    <div id="recordingOverlay" class="recording hidden">
-      <div class="rec-order">松开发送 · 上滑取消</div>
-      <div class="rec-timer" id="recTimer">0:00</div>
-    </div>
-  </footer>
-  <input type="file" id="filePicker" class="hidden" accept="*">
-  <input type="file" id="imgPicker" class="hidden" accept="image/*">
+      <div id="recordingOverlay" class="recording hidden">
+        <div class="rec-order">松开发送 · 上滑取消</div>
+        <div class="rec-timer" id="recTimer">0:00</div>
+      </div>
+    </footer>
+    <input type="file" id="filePicker" class="hidden" accept="*">
+    <input type="file" id="imgPicker" class="hidden" accept="image/*">
+  </section>
 </div>
 
-<!-- ===== 通话覆盖层 ===== -->
-<div id="callOverlay" class="call-overlay hidden">
-  <div class="call-card">
-    <div class="call-avatar" id="callAvatar">?</div>
-    <div class="call-title" id="callTitle">语音通话</div>
-    <div class="call-status" id="callStatus">呼叫中…</div>
-    <div class="call-actions">
-      <button id="callReject" class="call-btn-round call-reject hidden">✕</button>
-      <button id="callAccept" class="call-btn-round call-accept hidden">✓</button>
-      <button id="callHangup" class="call-btn-round call-hangup hidden">✕</button>
+<!-- ===== 站内通知横幅 ===== -->
+<div id="banner" class="banner hidden">
+  <div class="avatar banner-avatar" id="bannerAvatar"></div>
+  <div class="banner-body">
+    <div class="banner-title" id="bannerTitle">新消息</div>
+    <div class="banner-text" id="bannerText"></div>
+  </div>
+  <div class="banner-act" id="bannerAct">查看</div>
+</div>
+
+<!-- ===== 语音通话界面 ===== -->
+<div id="callOverlay" class="call-screen hidden">
+  <div class="call-aurora"></div>
+  <div class="call-inner">
+    <div class="call-head">
+      <span class="call-kicker" id="callKicker">语音通话</span>
+    </div>
+
+    <div class="call-stage">
+      <div class="call-halo"></div>
+      <div class="call-avatar avatar" id="callAvatar"></div>
+      <div class="call-eq" id="callEq"><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div>
+    </div>
+
+    <h2 class="call-name" id="callTitle">对方</h2>
+    <p class="call-status" id="callStatus">呼叫中…</p>
+
+    <div class="call-controls">
+      <div class="ctl">
+        <button id="callReject" class="ctl-btn danger hidden">✕</button>
+        <button id="callMute" class="ctl-btn hidden">🎙️</button>
+        <span class="ctl-label" id="ctlLeftLabel"></span>
+      </div>
+      <div class="ctl">
+        <button id="callAccept" class="ctl-btn accept hidden">✓</button>
+        <button id="callHangup" class="ctl-btn danger hidden">✕</button>
+        <span class="ctl-label" id="ctlCenterLabel"></span>
+      </div>
+      <div class="ctl">
+        <button id="callSpeaker" class="ctl-btn hidden">🔊</button>
+        <span class="ctl-label" id="ctlRightLabel"></span>
+      </div>
     </div>
   </div>
 </div>
 
 <!-- ===== 设置面板 ===== -->
-<div id="settingsOverlay" class="call-overlay hidden">
-  <div class="call-card settings-card">
-    <div class="call-title" style="text-align: center; margin-bottom: 8px;">设置</div>
+<div id="settingsOverlay" class="sheet-overlay hidden">
+  <div class="sheet-card">
+    <div class="sheet-title">设置</div>
+
+    <div class="me-card">
+      <span class="avatar me-card-avatar" id="settingsAvatar"></span>
+      <div class="me-card-text">
+        <div class="me-card-name" id="settingsName">我</div>
+        <div class="me-card-id">我的 ID <b id="settingsId">------</b></div>
+      </div>
+      <button id="copyIdBtn" class="btn-mini ghost">复制</button>
+    </div>
+
     <div class="setting-row">
       <div>
         <div class="setting-label">我的头像</div>
         <div class="setting-sub">换头像后对方也能看到</div>
       </div>
       <div class="setting-actions">
-        <img id="myAvatarPrev" class="avatar-preview" alt="">
+        <span class="avatar avatar-preview" id="myAvatarPrev"></span>
         <button id="pickAvatarBtn" class="btn-mini">更换</button>
       </div>
     </div>
+
     <div class="setting-row">
       <div>
         <div class="setting-label">聊天背景</div>
@@ -127,10 +196,21 @@
       </div>
       <div class="setting-actions">
         <button id="pickBgBtn" class="btn-mini">更换</button>
-        <button id="resetBgBtn" class="btn-mini ghost">恢复默认</button>
+        <button id="resetBgBtn" class="btn-mini ghost">恢复</button>
       </div>
     </div>
-    <div class="call-actions">
+
+    <div class="setting-row">
+      <div>
+        <div class="setting-label">新消息与来电通知</div>
+        <div class="setting-sub" id="notifySub">开启后即使切到别的应用也能收到提醒</div>
+      </div>
+      <div class="setting-actions">
+        <button id="notifyToggle" class="switch" aria-pressed="false"><span class="knob"></span></button>
+      </div>
+    </div>
+
+    <div class="sheet-actions">
       <button id="settingsClose" class="btn-mini ghost">关闭</button>
     </div>
   </div>
@@ -138,8 +218,8 @@
 <input type="file" id="avatarPicker" class="hidden" accept="image/*">
 <input type="file" id="bgPicker" class="hidden" accept="image/*">
 
-<!-- ===== 头像裁剪器(微信式正方形选区) ===== -->
-<div id="cropOverlay" class="call-overlay hidden">
+<!-- ===== 头像裁剪器 ===== -->
+<div id="cropOverlay" class="sheet-overlay hidden">
   <div class="crop-card">
     <div class="crop-title">调整头像</div>
     <div class="crop-stage" id="cropStage">
@@ -155,6 +235,6 @@
 </div>
 
 <div id="toast" class="toast"></div>
-<script src="/app.js?v=4"></script>
+<script src="/app.js?v=5"></script>
 </body>
 </html>
