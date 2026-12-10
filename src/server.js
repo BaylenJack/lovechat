@@ -6,10 +6,11 @@
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createHash, randomInt } from 'node:crypto';
+import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
-import { v4 as uuidv4 } from 'uuid';
+
+const uuidv4 = randomUUID;
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
@@ -614,7 +615,7 @@ process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
 process.on('uncaughtException', (e) => { console.error(e); try { flushSync(); } catch {} process.exit(1); });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log(`[server] lovechat 已启动 http://0.0.0.0:${PORT}`);
+server.listen(PORT, process.env.HOST || '0.0.0.0', () => {
+  console.log(`[server] lovechat 已启动 http://${process.env.HOST || '0.0.0.0'}:${PORT}`);
   console.log(`[server] 存档: ${DATA_FILE}`);
 });
