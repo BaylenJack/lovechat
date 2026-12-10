@@ -1,10 +1,10 @@
 # ☕ 我们的客厅 (LoveChat)
 
-> 一个像微信聊天界面一样的双人实时通信应用 —— 文字、语音条、图片、文件、语音通话。
+> 一个像微信聊天界面一样的双人实时通信应用 —— 好友制、文字、语音条、图片、文件、语音通话。
 
 [![MIT License](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node](https://img.shields.io/badge/node-%E2%89%A520-339933)](https://nodejs.org)
-[![WebRTC](https://img.shields.io/badge/WebRTC-Audio%20%2F%20P2P-blue)](https://webrtc.org)
+[![WebRTC](https://img.shields.io/badge/WebRTC-Audio%20%2FP2P-blue)](https://webrtc.org)
 [![PRs Welcome](https://img.shields.io/badge/PRs-welcome-brightgreen.svg)](CONTRIBUTING.md)
 
 <p align="center">
@@ -15,13 +15,16 @@
 
 为异地情侣 / 亲密伙伴设计的**极简双人聊天**：
 
-- 🎨 **微信风格 UI** —— 气泡消息流，输入区在最底部
-- 🔑 **房间密码** —— 首个进入者设置密码，之后进入需验证（服务端只存哈希）
-- 🖼️ **自定义头像** —— 双方可见，消息 / 顶栏 / 通话 / 动态统一显示
+- 🆔 **6 位数字 ID** —— 首次进入自动分配，凭设备身份认领，换页面也不会变
+- 👫 **好友制** —— 输入对方 ID 加好友（请求 / 同意），在好友列表里点一下就能聊天，不用约同一个房间
+- 💬 **微信风格 UI** —— 气泡消息流，输入区在最底部
+- 🔔 **通知系统** —— 新消息与来电提醒：站内横幅 + 未读角标 + 标题计数 + 系统通知 + 提示音 / 铃声
+- 🖼️ **自定义头像** —— 双方可见；没设置时使用 6 套预置默认头像（按 ID 稳定分配）
 - 🌄 **聊天背景** —— 自定义背景图，仅自己可见
 - 🌙 **动态** —— 图文动态 + 点赞，像两个人的朋友圈
 - 🎤 **语音条** —— 按住说话、松开发送，上滑取消
 - 📞 **语音通话** —— WebRTC 直连 + TURN 中继，穿透 NAT
+- ⌨️ **下滑收键盘** —— 输入时向下拖动聊天区即收起输入法
 - 📷 **图片消息** —— 客户端自动压缩（1200px / JPEG 0.82）
 - 📎 **文件消息** —— HTTP 上传（不走 WebSocket，速度快 5×）
 - 💾 **历史持久化** —— 服务端存消息 + 文件，重连不丢
@@ -49,9 +52,14 @@ npm install
 npm start
 ```
 
-服务默认监听 **8080 端口**。浏览器打开 `http://localhost:8080/`，输入昵称和房间名，告诉对方同样的房间名，就能聊天了。
+服务默认监听 **8080 端口**。浏览器打开 `http://localhost:8080/`，输入昵称进入，就会得到一个 6 位数字 ID。
 
-### 2. 公网部署（推荐）
+### 2. 把对方加成好友
+
+两个人都进入后，各自把界面左上角显示的数字 ID 告诉对方，在「输入对方 6 位 ID」里填上、点「添加」，
+对方点「同意」即可出现在好友列表里。之后点好友就能聊天，**不需要约定任何房间名**。
+
+### 3. 公网部署（推荐）
 
 **最简方式 — Cloudflare Tunnel（不需要备案）**
 
@@ -78,7 +86,7 @@ cloudflared tunnel run lovechat
 
 **自购 VPS**（最稳定）：一台 1 核 1GB 内存的轻量服务器够用，推荐**香港 / 日本**机房（延迟 < 100ms）。腾讯云轻量、香港轻量都行。
 
-### 3. 语音通话需要 TURN（穿透 NAT）
+### 4. 语音通话需要 TURN（穿透 NAT）
 
 手机在 4G/WiFi NAT 后时，P2P 直连会被防火墙拦。要配 TURN 中继：
 
@@ -94,13 +102,14 @@ sudo apt install coturn
 ```
 lovechat/
 ├── src/
-│   └── server.js          # Node 服务端 — ws + HTTP
+│   └── server.js          # Node 服务端 — ws + HTTP, 用户 / 好友 / 会话
 ├── public/
-│   ├── index.html         # 微信风格聊天界面
-│   ├── style.css          # 暖金主题样式
-│   └── app.js             # 前端逻辑（录音 / WebRTC / 消息收发 / 动态 / 设置）
+│   ├── index.html         # 聊天界面 + 好友列表 + 通话界面
+│   ├── style.css          # 夜空暖金主题样式
+│   ├── app.js             # 前端逻辑（好友 / 消息 / 通知 / 录音 / WebRTC / 动态）
+│   └── avatars/           # 6 套预置默认头像 (SVG)
 ├── test/
-│   └── e2e.mjs            # 端到端测试
+│   └── e2e.test.mjs       # 端到端测试（自启服务，跑完自动清理）
 ├── deploy/
 │   ├── systemd.service    # Linux 服务守护
 │   └── coturn.conf        # TURN 服务器配置示例
@@ -118,26 +127,26 @@ lovechat/
 | 变量 | 默认 | 说明 |
 |---|---|---|
 | `PORT` | `8080` | HTTP/WebSocket 端口 |
-| `DATA_FILE` | `data/messages.json` | 消息存档路径 |
+| `DATA_FILE` | `data/messages.json` | 用户 / 好友 / 会话存档路径 |
 | `MAX_UPLOAD` | `10 MB` | 文件上传上限 |
 
 ## 🧪 开发与测试
 
 ```bash
 npm install
-npm test          # 跑端到端测试(需要服务先启动)
+npm test          # 端到端测试: 自动在独立端口拉起服务, 用临时目录存档
 npm start         # 启动服务
 ```
 
 测试覆盖：
-- ✅ 文字 / 图片 / 文件 / 语音条消息收发
-- ✅ 历史持久化与重连
-- ✅ 房间密码（设置 / 错误密码拒绝 / 正确进入）
-- ✅ 动态（发布 / 点赞 / 取消点赞广播）
-- ✅ 头像（变更广播 / 重连带回）
-- ✅ WebRTC 信令（offer / answer / ICE）双向转发
-- ✅ 通话控制（邀请 / 接听 / 拒绝 / 挂断）
-- ✅ 非法输入防护
+- ✅ 身份分配（6 位 ID）与同 token 重连
+- ✅ 好友请求 / 同意 / 非法 ID 拒绝
+- ✅ 会话消息双向投递、未读数、已读清零
+- ✅ 非好友之间禁止发消息与发起通话
+- ✅ 通话信令（invite / signal / answer）定向投递，不漏给第三方
+- ✅ 动态发布与点赞
+- ✅ 输入提示定向转发
+- ✅ 默认头像资源可访问
 
 ## 🎨 设计原则
 
@@ -150,8 +159,10 @@ npm start         # 启动服务
 
 - **后端**：Node 20+, `ws`（WebSocket）, 纯文件持久化（无数据库依赖）
 - **前端**：零框架依赖（vanilla JS + Canvas-free UI），原生 WebRTC
-- **传输**：WebSocket（消息）+ HTTP/1.1（文件上传下载）
+- **传输**：WebSocket（消息 + 信令）+ HTTP/1.1（文件上传下载）
 - **音频**：Opus via WebRTC, **P2P 直连优先**，失败时回退 TURN
+- **通知**：站内横幅 + Notification API + WebAudio 合成提示音（无需音频素材）
+- **默认头像**：6 套 SVG，按用户 6 位 ID 哈希稳定分配
 
 ## 🤝 贡献
 
