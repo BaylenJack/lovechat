@@ -4,6 +4,8 @@ import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { WebSocket } from 'ws';
+import { createECDH } from 'node:crypto';
+import { loadVapid, decryptPayload, b64url } from '../src/push.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -289,4 +291,98 @@ test('输入提示: typing 定向转发', async () => {
   assert.equal(t.fromName, '小A');
 
   a.close(); b.close();
+});
+
+test('后台推送: VAPID 公钥可用, PWA 资源可访问', async () => {
+  const res = await fetch(`${BASE}/api/push/key`);
+  assert.equal(res.status, 200);
+  const { key } = await res.json();
+  const raw = Buffer.from(key.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  assert.equal(raw.length, 65, 'VAPID 公钥应为 65 字节未压缩点');
+  assert.equal(raw[0], 4, '首字节应为 0x04');
+
+  for (const p of ['/sw.js', '/manifest.json', '/icons/icon.svg', '/icons/icon-maskable.svg']) {
+    const r = await fetch(`${BASE}${p}`);
+    assert.equal(r.status, 200, `${p} 应可访问`);
+  }
+  const man = await fetch(`${BASE}/manifest.json`).then((r) => r.json());
+  assert.equal(man.start_url, '/');
+  assert.ok(man.icons.length >= 1, 'manifest 需要图标');
+});
+
+test('后台推送: 订阅写入存档, 退订后移除', async () => {
+  const a = new Client('A');
+  const wa = await a.connect(token('alpha'), '小A');
+
+  // 构造一个形状合法的订阅(不会真的发到 push 服务)
+  const sub = {
+    endpoint: 'https://push.example.com/send/abc123',
+    keys: {
+      p256dh: Buffer.concat([Buffer.from([4]), Buffer.alloc(64, 7)]).toString('base64url'),
+      auth: Buffer.alloc(16, 3).toString('base64url'),
+    },
+  };
+  a.send({ type: 'pushSubscribe', subscription: sub });
+  const ready = await a.waitFor('pushReady');
+  assert.equal(ready.count, 1, '订阅应被记录');
+
+  // 存档是 400ms 防抖落盘, 等它写完再核对
+  const dataFile = path.join(tmpDir, 'messages.json');
+  let saved = null;
+  for (let i = 0; i < 20; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    if (!fs.existsSync(dataFile)) continue;
+    saved = JSON.parse(fs.readFileSync(dataFile, 'utf8'));
+    if ((saved.users[wa.me.id]?.push || []).length) break;
+  }
+  assert.equal((saved.users[wa.me.id].push || []).length, 1, '存档里应保存订阅');
+  assert.equal(saved.users[wa.me.id].push[0].endpoint, sub.endpoint);
+
+  a.send({ type: 'pushUnsubscribe', endpoint: sub.endpoint });
+  const ready2 = await a.waitFor('pushReady', (m) => m.count === 0);
+  assert.equal(ready2.count, 0, '退订后应清空');
+
+  a.close();
+});
+
+test('后台推送: 载荷加密可被浏览器端解密(VAPID/RFC8291)', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lovechat-vapid-'));
+  try {
+    const svc = loadVapid(path.join(dir, 'vapid.json'));
+    assert.match(svc.publicKey, /^[A-Za-z0-9_-]{80,}$/, 'VAPID 公钥应为 base64url');
+
+    // 模拟浏览器: P-256 密钥对 + 16 字节 auth secret
+    const ua = createECDH('prime256v1');
+    ua.generateKeys();
+    const uaPub = ua.getPublicKey();
+    const auth = Buffer.alloc(16, 9);
+    const payload = JSON.stringify({ type: 'message', title: '阿眠', body: '在吗' });
+
+    const body = svc.encrypt(payload, b64url(uaPub), b64url(auth));
+    const out = decryptPayload(body, ua.getPrivateKey(), uaPub, auth);
+    assert.equal(out, payload, '浏览器侧应能解出原文');
+
+    const jwt = svc.jwt('https://push.example.com');
+    const parts = jwt.split('.');
+    assert.equal(parts.length, 3);
+    const head = JSON.parse(Buffer.from(parts[0], 'base64url').toString());
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString());
+    assert.equal(head.alg, 'ES256');
+    assert.equal(claims.aud, 'https://push.example.com');
+    assert.ok(claims.exp > Math.floor(Date.now() / 1000));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('后台推送: 非法订阅被忽略', async () => {
+  const a = new Client('A');
+  await a.connect(token('alpha'), '小A');
+  a.clear();
+  a.send({ type: 'pushSubscribe', subscription: { endpoint: 'http://insecure/x', keys: {} } });
+  a.send({ type: 'presence', visible: false });
+  a.send({ type: 'presence', visible: true });
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(a.msgs.filter((m) => m.type === 'pushReady').length, 0, 'http 端点不应被接受');
+  a.close();
 });

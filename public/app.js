@@ -5,11 +5,66 @@
 
 const $ = (id) => document.getElementById(id);
 
+// ================= 内联图标 =================
+// 与 index.html 里的线性图标风格保持一致(fill/stroke 用属性声明, 覆盖全局 svg 规则)
+const ICON = {
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5.6v12.8l10.2-6.4z" fill="currentColor" stroke="none"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7.6" y="5.4" width="3.1" height="13.2" rx="1.5" fill="currentColor" stroke="none"/><rect x="13.3" y="5.4" width="3.1" height="13.2" rx="1.5" fill="currentColor" stroke="none"/></svg>',
+  file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3.5H7.5A1.5 1.5 0 0 0 6 5v14a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 19V7.5z"/><path d="M14 3.5V7a1 1 0 0 0 1 1h3"/></svg>',
+  heart: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7.3-4.5-7.3-9.3A4.2 4.2 0 0 1 12 7.6a4.2 4.2 0 0 1 7.3 3.1C19.3 15.5 12 20 12 20z"/></svg>',
+};
+
+/** 切换语音条上的播放/暂停图标 */
+function setPlayIcon(bubble, playing) {
+  const btn = bubble && bubble.querySelector('.v-play');
+  if (!btn) return;
+  btn.innerHTML = playing ? ICON.pause : ICON.play;
+  btn.setAttribute('aria-label', playing ? '暂停语音' : '播放语音');
+}
+
+// ================= 手势锁定 =================
+// 目标: 页面不横向漂移、不被双指/双击缩放放大; 滚动与输入仍照常
+(function lockViewport() {
+  // 双指才开始就拦掉, 避免缩放动画把版面挤歪
+  document.addEventListener('touchstart', (e) => {
+    if (e.touches && e.touches.length > 1) e.preventDefault();
+  }, { passive: false });
+
+  // 双指移动同样拦掉(部分安卓浏览器 touchstart 不生效)
+  document.addEventListener('touchmove', (e) => {
+    if (e.touches && e.touches.length > 1) { e.preventDefault(); return; }
+  }, { passive: false });
+
+  // iOS Safari 的捏合手势
+  ['gesturestart', 'gesturechange', 'gestureend'].forEach((t) => {
+    document.addEventListener(t, (e) => e.preventDefault(), { passive: false });
+  });
+
+  // 横向位移一律归零, 纵向位置保留
+  const resetX = () => {
+    if (window.scrollX !== 0) window.scrollTo(0, window.scrollY);
+    if (document.documentElement.scrollLeft) document.documentElement.scrollLeft = 0;
+    if (document.body.scrollLeft) document.body.scrollLeft = 0;
+  };
+  window.addEventListener('scroll', resetX, { passive: true });
+  window.addEventListener('orientationchange', () => setTimeout(resetX, 260), { passive: true });
+
+  // 视觉视口被系统放大时(如辅助功能), 回正到 1 倍
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', () => {
+      if (window.visualViewport.scale > 1.02) resetX();
+    }, { passive: true });
+  }
+})();
+
 const KEY = {
   token: 'lovechat.token',
   name: 'lovechat.name',
   bg: 'lovechat.bg',
   notify: 'lovechat.notify',
+  noise: 'lovechat.noise',
+  push: 'lovechat.push',
+  mini: 'lovechat.callmini',
 };
 
 // ================= 身份 =================
@@ -54,6 +109,14 @@ let pendingIce = [];
 let iceRestartCount = 0;
 let muted = false;
 let speakerOn = false;
+// 通话降噪(默认开启, 用户可关)
+let noiseOn = localStorage.getItem(KEY.noise) !== '0';
+// 后台推送
+const pushApi = {
+  supported: 'serviceWorker' in navigator && 'PushManager' in window && location.protocol === 'https:',
+  reg: null,
+  sub: null,
+};
 
 // 录音状态
 let mediaRecorder = null;
@@ -125,6 +188,8 @@ function connect() {
   ws.onopen = () => {
     reconnectAttempt = 0;
     ws.send(JSON.stringify({ type: 'hello', token: TOKEN, name: me?.name || localStorage.getItem(KEY.name) || '' }));
+    sendPresence();
+    syncPush();
   };
 
   ws.onmessage = (ev) => {
@@ -150,6 +215,14 @@ function scheduleReconnect() {
 function send(obj) {
   if (!ws || ws.readyState !== WebSocket.OPEN) { toast('还没连上'); return false; }
   try { ws.send(JSON.stringify(obj)); return true; } catch { toast('发送失败'); return false; }
+}
+
+// 告知服务端我是否在前台: 后台由推送服务兜底, 前台走站内提示
+function sendPresence() {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify({ type: 'presence', visible: document.visibilityState === 'visible' }));
+  } catch { /* 忽略 */ }
 }
 
 function setStatus(text) {
@@ -253,6 +326,10 @@ function handle(m) {
 
     case 'callOffline':
       endCall('对方不在线');
+      break;
+
+    case 'pushReady':
+      updatePushUI();
       break;
 
     case 'signal':
@@ -514,25 +591,26 @@ function renderMessage(m, isHistory = false, container = null) {
     bubble.classList.add('voice-msg');
     const dur = m.duration || 0;
     bubble.innerHTML = `
-      <span class="v-icon">▶</span>
-      <span class="v-bar">${'<i></i>'.repeat(Math.max(4, Math.min(16, Math.ceil(dur / 2))))}</span>
-      <span class="v-dur">${dur}"</span>`;
-    bubble.onclick = () => {
-      const a = playVoice(m, true);
-      if (a) {
-        bubble.classList.add('playing');
-        a.onended = () => bubble.classList.remove('playing');
-        a.onerror = () => { bubble.classList.remove('playing'); toast('语音播放失败'); };
-      }
+      <button class="v-play" type="button" aria-label="播放语音">${ICON.play}</button>
+      <span class="v-track"><span class="v-fill"></span><span class="v-knob"></span></span>
+      <span class="v-time">${fmtDur(dur)}</span>`;
+    bubble.querySelector('.v-play').onclick = (e) => {
+      e.stopPropagation();
+      startVoice(bubble, m);
+    };
+    bubble.querySelector('.v-track').onclick = (e) => {
+      e.stopPropagation();
+      const r = e.currentTarget.getBoundingClientRect();
+      const ratio = r.width ? (e.clientX - r.left) / r.width : 0;
+      startVoice(bubble, m, { ratio });
     };
     if (!isHistory && mine && m.url && autoPlayVoice) {
       autoPlayVoice = false;
-      const a = playVoice(m, true);
-      if (a) { bubble.classList.add('playing'); a.onended = () => bubble.classList.remove('playing'); }
+      startVoice(bubble, m);
     }
   } else if (m.kind === 'file') {
     bubble.classList.add('file');
-    bubble.innerHTML = `<span class="f-icon">📄</span><span class="f-name"></span>`;
+    bubble.innerHTML = `<span class="f-icon">${ICON.file}</span><span class="f-name"></span>`;
     bubble.querySelector('.f-name').textContent = m.name || '文件';
     bubble.onclick = () => {
       if (m.url) { window.open(m.url, '_blank'); return; }
@@ -559,14 +637,105 @@ function showImagePreview(src) {
 }
 
 // ================= 语音条播放 =================
-let audioEl = null;
-function playVoice(m, auto = false) {
-  if (audioEl) { audioEl.pause(); audioEl = null; }
-  const src = m.url ? m.url : ('data:' + (m.mime || 'audio/webm') + ';base64,' + (m.data || ''));
-  if (!src) return;
-  audioEl = new Audio(src);
-  if (auto) audioEl.play();
-  return audioEl;
+let voicePlayer = null;
+
+function fmtDur(sec) {
+  const s = Math.max(0, Math.round(Number(sec) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+}
+
+function stopVoice() {
+  if (!voicePlayer) return;
+  const vp = voicePlayer;
+  voicePlayer = null;
+  try { vp.audio.pause(); } catch { /* 忽略 */ }
+  vp.bubble.classList.remove('playing', 'seeking');
+  setPlayIcon(vp.bubble, false);
+  if (vp.fill) vp.fill.style.width = '0%';
+  if (vp.knob) vp.knob.style.left = '0%';
+  if (vp.time) vp.time.textContent = fmtDur(vp.dur);
+}
+
+function voiceTotal(vp) {
+  const d = vp.audio.duration;
+  return Number.isFinite(d) && d > 0 ? d : (vp.dur || 0);
+}
+
+function paintVoice(vp, cur) {
+  const total = voiceTotal(vp) || 1;
+  const p = Math.max(0, Math.min(1, cur / total));
+  if (vp.fill) vp.fill.style.width = (p * 100).toFixed(2) + '%';
+  if (vp.knob) vp.knob.style.left = (p * 100).toFixed(2) + '%';
+  if (vp.time) {
+    vp.time.textContent = cur > 0.15 ? fmtDur(Math.max(0, total - cur)) : fmtDur(vp.dur || total);
+  }
+}
+
+function startVoice(bubble, m, opts = {}) {
+  const src = m.url || ('data:' + (m.mime || 'audio/webm') + ';base64,' + (m.data || ''));
+  if (!src) return null;
+
+  // 同一气泡: 播放中则暂停, 暂停则续播
+  if (voicePlayer && voicePlayer.bubble === bubble) {
+    const vp = voicePlayer;
+    if (opts.ratio != null) {
+      const total = voiceTotal(vp);
+      if (total) { vp.audio.currentTime = Math.max(0, Math.min(total - 0.08, total * opts.ratio)); paintVoice(vp, vp.audio.currentTime); }
+      if (vp.audio.paused) vp.audio.play().catch(() => {});
+      bubble.classList.add('playing');
+      return vp.audio;
+    }
+    if (vp.audio.paused) {
+      vp.audio.play().catch(() => {});
+      bubble.classList.add('playing');
+      setPlayIcon(bubble, true);
+    } else {
+      vp.audio.pause();
+      bubble.classList.remove('playing');
+      setPlayIcon(bubble, false);
+    }
+    return vp.audio;
+  }
+
+  stopVoice();
+  const audio = new Audio(src);
+  const vp = {
+    audio,
+    bubble,
+    dur: m.duration || 0,
+    fill: bubble.querySelector('.v-fill'),
+    knob: bubble.querySelector('.v-knob'),
+    time: bubble.querySelector('.v-time'),
+  };
+  voicePlayer = vp;
+  bubble.classList.add('playing');
+  setPlayIcon(bubble, true);
+
+  audio.onloadedmetadata = () => paintVoice(vp, audio.currentTime || 0);
+  audio.ontimeupdate = () => paintVoice(vp, audio.currentTime);
+  audio.onended = () => {
+    bubble.classList.remove('playing');
+    setPlayIcon(bubble, false);
+    paintVoice(vp, 0);
+    if (voicePlayer === vp) voicePlayer = null;
+  };
+  audio.onerror = () => {
+    bubble.classList.remove('playing');
+    setPlayIcon(bubble, false);
+    if (voicePlayer === vp) voicePlayer = null;
+    toast('语音播放失败');
+  };
+
+  if (opts.ratio != null) {
+    const seek = () => {
+      const total = voiceTotal(vp);
+      if (total) audio.currentTime = Math.max(0, Math.min(total - 0.08, total * opts.ratio));
+    };
+    if (audio.readyState >= 1) seek(); else audio.onloadedmetadata = () => { seek(); paintVoice(vp, audio.currentTime); };
+  }
+
+  audio.play().catch(() => { /* 移动端首次需用户手势, 点击本身即手势 */ });
+  return audio;
 }
 
 // ================= 通知系统 =================
@@ -656,6 +825,8 @@ function notifyPermission() {
 function notifyLocal(title, body, peerId) {
   if (!notifyOn) return;
   if (document.visibilityState === 'visible') return; // 前台用站内横幅
+  // 已订阅 Web Push 时交给系统推送, 避免同一条消息弹两次
+  if (pushWanted() && pushApi.sub) return;
   if (notifyPermission() !== 'granted') return;
   try {
     const n = new Notification(title, {
@@ -714,7 +885,7 @@ document.addEventListener('pointerdown', () => ensureAudioCtx(), { once: true })
 let isRecording = false;
 function startRecording() {
   if (isRecording) return;
-  navigator.mediaDevices.getUserMedia({ audio: true })
+  navigator.mediaDevices.getUserMedia({ audio: audioConstraints() })
     .then((stream) => {
       recStream = stream;
       recChunks = [];
@@ -782,7 +953,15 @@ const iceServers = [
   },
 ];
 
-const AUDIO_CONSTRAINTS = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+// 采集约束: 回声消除常开, 降噪跟随用户开关
+function audioConstraints() {
+  return {
+    echoCancellation: true,
+    noiseSuppression: noiseOn,
+    autoGainControl: true,
+    channelCount: 1,
+  };
+}
 
 async function createPeer() {
   pc = new RTCPeerConnection({ iceServers });
@@ -863,7 +1042,7 @@ async function startCall() {
   if (!peer.online) return toast('对方不在线，无法发起通话');
   callPeer = { ...peer };
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
     ensureAudioCtx();
     localStream.getAudioTracks().forEach((t) => { t.enabled = true; });
   } catch {
@@ -932,6 +1111,14 @@ function showCallUI(mode) {
 
   const show = (id, on) => $(id).classList.toggle('hidden', !on);
 
+  // 通话中才可缩小为小窗; 呼叫/响铃态一律还原全屏
+  show('callMinBtn', mode === 'talking' || mode === 'reconnecting');
+  if (mode === 'ringing' || mode === 'calling') {
+    el.classList.remove('mini');
+    el.style.removeProperty('--mini-x');
+    el.style.removeProperty('--mini-y');
+  }
+
   // 左: 响铃时是拒绝, 通话中是静音
   show('callReject', mode === 'ringing');
   show('callMute', mode === 'talking');
@@ -953,6 +1140,9 @@ function showCallUI(mode) {
   if (slots[0]) slots[0].style.display = (mode === 'ringing' || mode === 'talking') ? '' : 'none';
   if (slots[2]) slots[2].style.display = mode === 'talking' ? '' : 'none';
 
+  // 只有响铃态才允许铃声存在: 一旦进入其它状态(含接听瞬间)立即停
+  if (mode !== 'ringing') stopRing();
+
   if (mode === 'talking' || mode === 'reconnecting') {
     callStartTime = callStartTime || Date.now();
     if (!callTimerRaf) callTimerRaf = requestAnimationFrame(tickCallTimer);
@@ -967,8 +1157,113 @@ function tickCallTimer() {
   if (callState !== 'talking') { callTimerRaf = null; return; }
   const sec = Math.floor((Date.now() - callStartTime) / 1000);
   $('callStatus').textContent = `${String(Math.floor(sec / 60)).padStart(2, '0')}:${String(sec % 60).padStart(2, '0')}`;
+  if ($('callOverlay').classList.contains('mini')) updateMiniInfo();
   callTimerRaf = requestAnimationFrame(tickCallTimer);
 }
+
+// ================= 通话小窗: 缩小 / 拖动 / 还原 =================
+let miniDrag = null;
+
+function miniBounds() {
+  const el = $('callOverlay');
+  const w = el.offsetWidth || 158;
+  const h = el.offsetHeight || 120;
+  const pad = 8;
+  return { pad, maxX: Math.max(pad, window.innerWidth - w - pad), maxY: Math.max(pad, window.innerHeight - h - pad) };
+}
+
+function applyMiniPos(x, y, persist = false) {
+  const el = $('callOverlay');
+  const b = miniBounds();
+  const px = Math.round(Math.min(Math.max(x, b.pad), b.maxX));
+  const py = Math.round(Math.min(Math.max(y, b.pad), b.maxY));
+  el.style.setProperty('--mini-x', `${px}px`);
+  el.style.setProperty('--mini-y', `${py}px`);
+  if (persist) localStorage.setItem(KEY.mini, JSON.stringify({ x: px, y: py }));
+  return { x: px, y: py };
+}
+
+function savedMiniPos() {
+  try {
+    const p = JSON.parse(localStorage.getItem(KEY.mini) || 'null');
+    if (p && Number.isFinite(p.x) && Number.isFinite(p.y)) return p;
+  } catch { /* 忽略 */ }
+  const b = miniBounds();
+  return { x: b.maxX, y: b.pad + 84 };
+}
+
+function updateMiniInfo() {
+  if (!callPeer) return;
+  paintAvatar($('miniAvatar'), callPeer.id, callPeer.avatar || avatarOf(callPeer.id));
+  $('miniName').textContent = callPeer.name;
+  const t = $('callStatus').textContent;
+  if (t) $('miniTimer').textContent = t;
+}
+
+function minimizeCall() {
+  if (callState !== 'talking' && callState !== 'reconnecting') return;
+  const el = $('callOverlay');
+  el.classList.add('mini');
+  const p = savedMiniPos();
+  applyMiniPos(p.x, p.y);
+  updateMiniInfo();
+}
+
+function restoreCall() {
+  const el = $('callOverlay');
+  if (!el.classList.contains('mini')) return;
+  el.classList.remove('mini');
+  el.style.removeProperty('--mini-x');
+  el.style.removeProperty('--mini-y');
+  if (callState !== 'idle') showCallUI(callState === 'reconnecting' ? 'reconnecting' : callState);
+}
+
+(function setupMiniDrag() {
+  const el = $('callOverlay');
+
+  el.addEventListener('pointerdown', (e) => {
+    if (!el.classList.contains('mini')) return;
+    if (e.target.closest('button')) return;
+    miniDrag = {
+      id: e.pointerId,
+      sx: e.clientX,
+      sy: e.clientY,
+      ox: parseFloat(el.style.getPropertyValue('--mini-x')) || 0,
+      oy: parseFloat(el.style.getPropertyValue('--mini-y')) || 0,
+      moved: false,
+    };
+    try { el.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+    e.preventDefault();
+  });
+
+  el.addEventListener('pointermove', (e) => {
+    if (!miniDrag || e.pointerId !== miniDrag.id) return;
+    const dx = e.clientX - miniDrag.sx;
+    const dy = e.clientY - miniDrag.sy;
+    if (Math.abs(dx) > 4 || Math.abs(dy) > 4) miniDrag.moved = true;
+    applyMiniPos(miniDrag.ox + dx, miniDrag.oy + dy);
+  });
+
+  const finish = (e) => {
+    if (!miniDrag || (e && e.pointerId !== miniDrag.id)) return;
+    const d = miniDrag;
+    miniDrag = null;
+    try { el.releasePointerCapture(d.id); } catch { /* 忽略 */ }
+    const x = parseFloat(el.style.getPropertyValue('--mini-x')) || d.ox;
+    const y = parseFloat(el.style.getPropertyValue('--mini-y')) || d.oy;
+    applyMiniPos(x, y, true);
+    if (!d.moved) restoreCall(); // 轻点小窗即展开
+  };
+  el.addEventListener('pointerup', finish);
+  el.addEventListener('pointercancel', finish);
+
+  window.addEventListener('resize', () => {
+    if (!el.classList.contains('mini')) return;
+    const x = parseFloat(el.style.getPropertyValue('--mini-x')) || 0;
+    const y = parseFloat(el.style.getPropertyValue('--mini-y')) || 0;
+    applyMiniPos(x, y, true);
+  }, { passive: true });
+})();
 
 function endCall(reason) {
   if (callState === 'idle') return;
@@ -988,8 +1283,11 @@ function endCall(reason) {
   pendingOffer = null;
   muted = false;
   speakerOn = false;
-  $('callOverlay').classList.add('hidden');
-  $('callOverlay').classList.remove('state-ringing', 'state-calling', 'state-talking', 'state-reconnecting');
+  const overlay = $('callOverlay');
+  overlay.classList.add('hidden');
+  overlay.classList.remove('mini', 'state-ringing', 'state-calling', 'state-talking', 'state-reconnecting');
+  overlay.style.removeProperty('--mini-x');
+  overlay.style.removeProperty('--mini-y');
   $('callEq').classList.remove('on');
   if (reason) toast(reason);
   if (target) callPeer = null;
@@ -997,10 +1295,14 @@ function endCall(reason) {
 
 async function acceptCall() {
   if (callState !== 'ringing' || !callPeer) return;
+  // 点接听的这一刻就停铃, 不要等麦克风授权和 SDP 协商
+  stopRing();
+  if (navigator.vibrate) navigator.vibrate(0);
+  $('callStatus').textContent = '正在接通…';
   if (!pendingOffer) { toast('连接未就绪，请重试'); return; }
   unlockAudio();
   try {
-    localStream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO_CONSTRAINTS });
+    localStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
     ensureAudioCtx();
     localStream.getAudioTracks().forEach((t) => { t.enabled = true; });
   } catch {
@@ -1331,8 +1633,170 @@ $('callReject').onclick = () => {
 $('callHangup').onclick = () => endCall();
 $('callMute').onclick = toggleMute;
 $('callSpeaker').onclick = toggleSpeaker;
+$('callMinBtn').onclick = minimizeCall;
+$('miniRestore').onclick = (e) => { e.stopPropagation(); restoreCall(); };
+$('miniHangup').onclick = (e) => { e.stopPropagation(); endCall(); };
 
-// 返回好友列表
+// ================= 通话降噪开关 =================
+function updateNoiseUI() {
+  const sw = $('noiseToggle');
+  if (sw) {
+    sw.classList.toggle('on', noiseOn);
+    sw.setAttribute('aria-pressed', noiseOn ? 'true' : 'false');
+  }
+}
+
+async function applyNoiseToLiveTrack() {
+  if (!localStream) return;
+  for (const t of localStream.getAudioTracks()) {
+    try {
+      await t.applyConstraints({ noiseSuppression: noiseOn, echoCancellation: true, autoGainControl: true });
+    } catch { /* 部分设备不支持运行期调整, 下次通话生效 */ }
+  }
+}
+
+function toggleNoise() {
+  noiseOn = !noiseOn;
+  localStorage.setItem(KEY.noise, noiseOn ? '1' : '0');
+  updateNoiseUI();
+  applyNoiseToLiveTrack();
+  toast(noiseOn ? '已开启通话降噪' : '已关闭通话降噪（可能听到更多环境声）');
+}
+
+// ================= 后台推送 (Web Push) =================
+function urlB64ToUint8Array(base64) {
+  const pad = '='.repeat((4 - (base64.length % 4)) % 4);
+  const raw = atob((base64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  const arr = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) arr[i] = raw.charCodeAt(i);
+  return arr;
+}
+
+async function ensureSW() {
+  if (!pushApi.supported) return null;
+  if (pushApi.reg) return pushApi.reg;
+  try {
+    pushApi.reg = await navigator.serviceWorker.register('/sw.js', { scope: '/' });
+    await navigator.serviceWorker.ready;
+    return pushApi.reg;
+  } catch {
+    return null;
+  }
+}
+
+function pushWanted() {
+  return localStorage.getItem(KEY.push) === '1';
+}
+
+// Service Worker 回传: 通知点击 / 订阅轮换
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', (e) => {
+    const d = e.data || {};
+    if (d.type === 'push-open' && /^[1-9]\d{5}$/.test(d.peerId || '')) {
+      if (friends.some((f) => f.id === d.peerId)) openChat(d.peerId);
+      else {
+        activePeerId = d.peerId;
+        showView('friends');
+        toast('对方还不在好友列表里');
+      }
+    }
+    if (d.type === 'push-resubscribe' && d.subscription) {
+      pushApi.sub = d.subscription;
+      send({ type: 'pushSubscribe', subscription: d.subscription });
+    }
+  });
+}
+
+async function syncPush() {
+  if (!pushWanted()) return;
+  const reg = await ensureSW();
+  if (!reg) return;
+  let sub = null;
+  try { sub = await reg.pushManager.getSubscription(); } catch { /* 忽略 */ }
+  if (!sub) {
+    try {
+      const { key } = await fetch('/api/push/key').then((r) => r.json());
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlB64ToUint8Array(key),
+      });
+    } catch {
+      return;
+    }
+  }
+  pushApi.sub = sub;
+  send({ type: 'pushSubscribe', subscription: sub.toJSON() });
+  updatePushUI();
+}
+
+async function enablePush() {
+  if (!pushApi.supported) return toast('当前环境不支持后台推送（需要 HTTPS）');
+  if (notifyPermission() !== 'granted') {
+    try { await Notification.requestPermission(); } catch { /* 忽略 */ }
+  }
+  if (notifyPermission() !== 'granted') return toast('需要允许浏览器通知后才能后台提醒');
+  const reg = await ensureSW();
+  if (!reg) return toast('后台服务注册失败，请刷新重试');
+  let sub = null;
+  try { sub = await reg.pushManager.getSubscription(); } catch { /* 忽略 */ }
+  if (!sub) {
+    try {
+      const { key } = await fetch('/api/push/key').then((r) => r.json());
+      sub = await reg.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlB64ToUint8Array(key),
+      });
+    } catch {
+      return toast('订阅失败，请稍后再试');
+    }
+  }
+  pushApi.sub = sub;
+  localStorage.setItem(KEY.push, '1');
+  localStorage.setItem(KEY.notify, '1');
+  notifyOn = true;
+  updateNotifyUI();
+  send({ type: 'pushSubscribe', subscription: sub.toJSON() });
+  updatePushUI();
+  toast('后台推送已开启');
+}
+
+async function disablePush() {
+  localStorage.setItem(KEY.push, '0');
+  const sub = pushApi.sub || (pushApi.reg ? await pushApi.reg.pushManager.getSubscription() : null);
+  if (sub) {
+    send({ type: 'pushUnsubscribe', endpoint: sub.endpoint });
+    try { await sub.unsubscribe(); } catch { /* 忽略 */ }
+  }
+  pushApi.sub = null;
+  updatePushUI();
+  toast('后台推送已关闭');
+}
+
+function togglePush() {
+  return pushWanted() && !!pushApi.sub ? disablePush() : enablePush();
+}
+
+function updatePushUI() {
+  const btn = $('pushBtn');
+  const sub = $('pushSub');
+  const on = pushWanted() && !!pushApi.sub;
+  const usable = pushApi.supported;
+  if (btn) {
+    btn.textContent = on ? '关闭' : '开启';
+    btn.classList.toggle('ghost', on);
+    btn.disabled = !usable;
+    btn.classList.toggle('disabled', !usable);
+  }
+  if (sub) {
+    sub.textContent = on
+      ? '已开启：页面关闭或退到后台也能收到提醒'
+      : (usable
+        ? '关闭页面后仍可收到消息与来电（需允许浏览器通知）'
+        : '当前浏览器不支持后台推送（需通过 HTTPS 访问）');
+  }
+}
+
+// ================= 返回好友列表 =================
 $('backBtn').onclick = closeChat;
 
 // ================= 好友操作 =================
@@ -1358,6 +1822,8 @@ $('pickAvatarBtn').onclick = () => $('avatarPicker').click();
 $('pickBgBtn').onclick = () => $('bgPicker').click();
 $('notifyBtn').onclick = () => { $('settingsOverlay').classList.remove('hidden'); };
 $('notifyToggle').onclick = toggleNotify;
+$('noiseToggle').onclick = toggleNoise;
+$('pushBtn').onclick = togglePush;
 $('copyIdBtn').onclick = async () => {
   if (!me) return;
   try {
@@ -1612,7 +2078,7 @@ function renderMoments() {
       ${mo.text ? '<div class="moment-text-body"></div>' : ''}
       ${mo.images && mo.images.length ? '<div class="moment-grid"></div>' : ''}
       <div class="moment-like${mo.likes && mo.likes.includes(me.id) ? ' on' : ''}">
-        <span class="heart">❤️</span><span class="like-count"></span>
+        <span class="heart">${ICON.heart}</span><span class="like-count"></span>
       </div>`;
     card.querySelector('.moment-author').textContent = nameOf(mo.author, mo.authorName);
     paintAvatar(card.querySelector('.moment-head .avatar'), mo.author, avatarOf(mo.author));
@@ -1693,9 +2159,32 @@ $('nameInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') enter
 $('nameInput').value = localStorage.getItem(KEY.name) || '';
 
 updateNotifyUI();
+updateNoiseUI();
+updatePushUI();
+
+// 推送注册尽早做: 让系统通知的点击事件能第一时间被接管
+if (window.isSecureContext && 'serviceWorker' in navigator) ensureSW();
+
+// 从推送通知点进来: /?peer=123456 直接落到对应会话
+(function openFromQuery() {
+  const p = new URLSearchParams(location.search).get('peer');
+  if (p && /^[1-9]\d{5}$/.test(p)) {
+    activePeerId = p;
+    try { history.replaceState(null, '', location.pathname); } catch { /* 忽略 */ }
+  }
+})();
+
+// 老用户直接进入: 已保存过名字就不必每次刷新都再点一遍「进入」
+(function autoEnter() {
+  const saved = (localStorage.getItem(KEY.name) || '').trim();
+  if (!saved) return;
+  $('nameInput').value = saved;
+  enter();
+})();
 
 // 断线自动重连 + 后台恢复
 document.addEventListener('visibilitychange', () => {
+  sendPresence();
   if (document.visibilityState === 'visible') {
     if (me && (!ws || ws.readyState === WebSocket.CLOSED || ws.readyState === WebSocket.CLOSING)) {
       reconnectAttempt = 0;

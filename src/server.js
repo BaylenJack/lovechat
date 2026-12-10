@@ -9,6 +9,7 @@ import path from 'node:path';
 import { createHash, randomInt, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer, WebSocket } from 'ws';
+import { loadVapid } from './push.js';
 
 const uuidv4 = randomUUID;
 
@@ -122,6 +123,23 @@ server.on('request', (req, res) => {
     req.on('error', () => { try { res.writeHead(400); res.end(); } catch {} });
     return;
   }
+  if (req.method === 'GET' && req.url === '/api/push/key') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({ key: pushService.publicKey }));
+  }
+  if (req.method === 'POST' && req.url === '/api/push/test') {
+    const token = req.headers['x-token'];
+    const uid = validToken(token) ? store.keys[sha(token)] : null;
+    const u = uid ? store.users[uid] : null;
+    if (!u) { res.writeHead(403); return res.end('forbidden'); }
+    sendPush(u, { type: 'message', title: 'lovechat 测试', body: '后台推送已接通', tag: 'lovechat-test', at: Date.now() })
+      .then((n) => {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ sent: n, subs: (u.push || []).length }));
+      })
+      .catch(() => { res.writeHead(500); res.end('error'); });
+    return;
+  }
   if (req.method === 'GET' && req.url.startsWith('/api/file/')) {
     const id = req.url.slice('/api/file/'.length).replace(/[^\w.-]/g, '');
     const file = path.join(FILES_DIR, id);
@@ -166,6 +184,73 @@ server.on('request', (req, res) => {
     res.end('server error');
   }
 });
+
+// ---------- Web Push (VAPID 与加密见 src/push.js) ----------
+const VAPID_FILE = process.env.VAPID_FILE || path.join(path.dirname(DATA_FILE), 'vapid.json');
+const pushService = loadVapid(VAPID_FILE, process.env.PUSH_SUBJECT || 'htyiybb.top');
+if (pushService.created) console.log('[push] 已生成 VAPID 密钥:', VAPID_FILE);
+
+function dropSubscription(user, endpoint) {
+  if (!user || !Array.isArray(user.push)) return;
+  const before = user.push.length;
+  user.push = user.push.filter((s) => s.endpoint !== endpoint);
+  if (user.push.length !== before) markDirty();
+}
+
+async function sendPush(user, payload) {
+  if (!user || !Array.isArray(user.push) || !user.push.length) return 0;
+  const body = JSON.stringify(payload);
+  let ok = 0;
+  for (const sub of user.push.slice(-5)) {
+    if (!sub || !sub.endpoint || !sub.keys) continue;
+    let aud = '';
+    try { aud = new URL(sub.endpoint).origin; } catch { continue; }
+    try {
+      const encrypted = pushService.encrypt(body, sub.keys.p256dh, sub.keys.auth);
+      const res = await fetch(sub.endpoint, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'Content-Encoding': 'aes128gcm',
+          TTL: String(payload.ttl || 43200),
+          Urgency: payload.urgency || 'normal',
+          Authorization: `vapid t=${pushService.jwt(aud)}, k=${pushService.publicKey}`,
+        },
+        body: encrypted,
+      });
+      if (res.status === 404 || res.status === 410) {
+        dropSubscription(user, sub.endpoint); // 订阅已失效, 清掉
+      } else if (res.ok) {
+        ok++;
+      } else {
+        const text = await res.text().catch(() => '');
+        console.error('[push] 推送被拒', res.status, text.slice(0, 160));
+      }
+    } catch (e) {
+      console.error('[push] 发送失败:', e.message);
+    }
+  }
+  return ok;
+}
+
+// 用户当前是否"看不见"页面: 没有连接, 或所有连接都不可见
+function shouldPush(userId) {
+  const set = userSockets.get(userId);
+  if (!set || !set.size) return true;
+  for (const ws of set) {
+    const info = sockets.get(ws);
+    if (info && info.visible) return false;
+  }
+  return true;
+}
+
+const previewOf = (m) => {
+  if (!m) return '';
+  if (m.kind === 'text') return m.text.slice(0, 60);
+  if (m.kind === 'voice') return '[语音]';
+  if (m.kind === 'image') return '[图片]';
+  return `[文件] ${m.name || ''}`;
+};
 
 // ---------- WebSocket ----------
 const wss = new WebSocketServer({ server, maxPayload: MAX_MSG });
@@ -330,6 +415,7 @@ function doHello(ws, msg) {
 
   const info = sockets.get(ws);
   info.userId = userId;
+  info.visible = true; // 握手即视为前台
   if (!userSockets.has(userId)) userSockets.set(userId, new Set());
   userSockets.get(userId).add(ws);
 
@@ -346,6 +432,13 @@ function handle(ws, msg) {
 
   if (msg.type === 'hello') return doHello(ws, msg);
   if (msg.type === 'ping') return send(ws, 'pong', {});
+
+  // 前台/后台状态: 决定是走站内提示还是系统推送
+  if (msg.type === 'presence') {
+    const cur = sockets.get(ws);
+    if (cur) cur.visible = msg.visible !== false;
+    return;
+  }
 
   const me = info.userId ? store.users[info.userId] : null;
   if (!me) return send(ws, 'error', { error: '尚未登录' });
@@ -378,6 +471,16 @@ function handle(ws, msg) {
       deliver(toId, 'friendRequest', { from: profileOf(me) });
       pushSocial(toId);
       pushSocial(me.id);
+      if (shouldPush(toId)) {
+        sendPush(target, {
+          type: 'friend',
+          title: '好友请求',
+          body: `${me.name} 想加你为好友`,
+          peerId: me.id,
+          tag: `lc-friend-${me.id}`,
+          ttl: 86400,
+        });
+      }
       break;
     }
 
@@ -492,6 +595,33 @@ function handle(ws, msg) {
       break;
     }
 
+    // ---- 后台推送订阅 ----
+    case 'pushSubscribe': {
+      const sub = msg.subscription;
+      if (!sub || typeof sub.endpoint !== 'string' || !/^https:\/\//.test(sub.endpoint)) return;
+      const keys = sub.keys || {};
+      if (typeof keys.p256dh !== 'string' || typeof keys.auth !== 'string') return;
+      me.push = (me.push || []).filter((s) => s.endpoint !== sub.endpoint);
+      me.push.push({
+        endpoint: sub.endpoint.slice(0, 500),
+        keys: { p256dh: keys.p256dh.slice(0, 200), auth: keys.auth.slice(0, 100) },
+        at: Date.now(),
+      });
+      if (me.push.length > 8) me.push = me.push.slice(-8);
+      markDirty();
+      send(ws, 'pushReady', { count: me.push.length });
+      break;
+    }
+
+    case 'pushUnsubscribe': {
+      const ep = typeof msg.endpoint === 'string' ? msg.endpoint : '';
+      if (!ep) return;
+      me.push = (me.push || []).filter((s) => s.endpoint !== ep);
+      markDirty();
+      send(ws, 'pushReady', { count: (me.push || []).length });
+      break;
+    }
+
     // ---- 资料 ----
     case 'setAvatar': {
       if (!validUrl(msg.url)) return send(ws, 'error', { error: '文件地址不合法' });
@@ -509,7 +639,24 @@ function handle(ws, msg) {
       const action = ['invite', 'accept', 'reject', 'hangup', 'busy'].includes(msg.action) ? msg.action : '';
       if (!action) return;
       const ok = deliver(to, 'call', { from: me.id, fromName: me.name, action });
-      if (action === 'invite' && !ok) send(ws, 'callOffline', { to });
+      if (action === 'invite') {
+        const target = store.users[to];
+        if (target && shouldPush(to)) {
+          sendPush(target, {
+            type: 'call',
+            title: `${me.name} 来电`,
+            body: '邀请你语音通话',
+            peerId: me.id,
+            tag: `lc-call-${me.id}`,
+            at: Date.now(),
+            requireInteraction: true,
+            urgency: 'high',
+            ttl: 90,
+          });
+        }
+        // 既不在线、也没有推送订阅, 才判定为"不在线"
+        if (!ok && !((target && target.push) || []).length) send(ws, 'callOffline', { to });
+      }
       break;
     }
 
@@ -591,6 +738,19 @@ function pushMessage(fromId, toId, m) {
   deliver(toId, 'message', { peerId: fromId, message: m });
   pushSocial(toId); // 未读角标 + 会话预览
   pushSocial(fromId);
+
+  // 对方看不见页面(关掉/后台)时用系统推送兜底
+  if (to && shouldPush(toId)) {
+    sendPush(to, {
+      type: 'message',
+      title: store.users[fromId]?.name || '新消息',
+      body: previewOf(m),
+      peerId: fromId,
+      tag: `lc-msg-${fromId}`,
+      at: m.at,
+      ttl: 43200,
+    });
+  }
 }
 
 // 心跳
