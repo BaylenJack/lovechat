@@ -3,35 +3,39 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content">
-<meta name="theme-color" content="#fff8f2">
+<meta name="theme-color" content="#faf6f2">
 <meta name="color-scheme" content="light">
+<meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="default">
-<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="lovechat">
 <meta name="format-detection" content="telephone=no">
 <title>lovechat</title>
 <link rel="manifest" href="/manifest.json">
-<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23ff8a4c'/><stop offset='1' stop-color='%23ff4e7c'/></linearGradient></defs><rect width='32' height='32' rx='9' fill='%23fff3e9'/><path d='M16 25.2s-9.2-5.7-9.2-11.5A5.2 5.2 0 0 1 16 9.5a5.2 5.2 0 0 1 9.2 4.2c0 5.8-9.2 11.5-9.2 11.5z' fill='url(%23g)'/></svg>">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><defs><linearGradient id='g' x1='0' y1='0' x2='1' y2='1'><stop offset='0' stop-color='%23f2683c'/><stop offset='1' stop-color='%23e8486f'/></linearGradient></defs><rect width='32' height='32' rx='9' fill='%23fff4ec'/><path d='M16 25.2s-9.2-5.7-9.2-11.5A5.2 5.2 0 0 1 16 9.5a5.2 5.2 0 0 1 9.2 4.2c0 5.8-9.2 11.5-9.2 11.5z' fill='url(%23g)'/></svg>">
 <link rel="apple-touch-icon" href="/icons/icon.svg">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@400;500;600;700&family=Instrument+Serif:ital@1&display=swap">
-<link rel="stylesheet" href="/style.css?v=7">
+<link rel="stylesheet" href="/style.css?v=8">
 </head>
 <body>
+
+<!-- ===== 非安全上下文提示（仅 http / IP 直连时出现） ===== -->
+<div id="secureBar" class="secure-bar hidden">
+  <span class="secure-text">当前不是加密连接，通知与拍照不可用</span>
+  <button id="secureGo" class="secure-go" type="button">打开加密版</button>
+</div>
 
 <!-- ===== 登录 / 进入 ===== -->
 <div id="lobby" class="lobby">
   <div class="lobby-card">
     <div class="brand">
       <h1 class="brand-name">lovechat</h1>
-      <p class="brand-sub">两人的私人空间</p>
+      <p class="brand-sub">两个人的私人空间</p>
     </div>
     <label class="field">
       <span class="field-label">你的名字</span>
       <input id="nameInput" class="field-input" maxlength="16" placeholder="输入你的名字" autocomplete="off">
     </label>
-    <button id="enterBtn" class="btn-primary">进入 →</button>
+    <button id="enterBtn" class="btn-primary" type="button">进入</button>
     <p class="hint">进入后会自动分配一个 6 位数字 ID，把它发给对方，就能互相加好友聊天了。</p>
   </div>
 </div>
@@ -42,23 +46,20 @@
   <!-- ========== 好友列表 ========== -->
   <section id="friendsView" class="view">
     <header class="topbar">
-      <button id="meBtn" class="me-chip" title="我的资料">
+      <button id="meBtn" class="me-chip" type="button" title="我的资料">
         <span class="avatar me-avatar" id="myAvatar"></span>
         <span class="me-text">
           <span class="me-name" id="myNameLabel">我</span>
           <span class="me-id">ID <b id="myIdLabel">------</b></span>
         </span>
       </button>
-      <button id="notifyBtn" class="icon-btn" title="通知">
-        <span class="ico"><svg viewBox="0 0 24 24"><path d="M18 8.5a6 6 0 1 0-12 0c0 6-2.2 7.2-2.2 7.2h16.4S18 14.5 18 8.5"/><path d="M10.2 19.4a2.2 2.2 0 0 0 3.6 0"/></svg></span><span class="dot hidden" id="notifyDot"></span>
-      </button>
-      <button id="settingsBtn" class="icon-btn" title="设置"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.5 14.9a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
+      <button id="settingsBtn" class="icon-btn" type="button" title="设置" aria-label="设置"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3.2"/><path d="M19.5 14.9a1.7 1.7 0 0 0 .3 1.9l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-2.9 1.2V21a2 2 0 1 1-4 0v-.2a1.7 1.7 0 0 0-2.9-1.2l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0-1.2-2.9H3a2 2 0 1 1 0-4h.2a1.7 1.7 0 0 0 1.2-2.9l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 2.9-1.2V3a2 2 0 1 1 4 0v.2a1.7 1.7 0 0 0 2.9 1.2l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0 1.2 2.9H21a2 2 0 1 1 0 4h-.2a1.7 1.7 0 0 0-1.5 1z"/></svg></button>
     </header>
 
     <div class="add-friend">
       <input id="addInput" class="add-input" inputmode="numeric" maxlength="6" placeholder="输入对方 6 位 ID"
              autocomplete="off" enterkeyhint="send">
-      <button id="addBtn" class="add-btn">添加</button>
+      <button id="addBtn" class="add-btn" type="button">添加</button>
     </div>
 
     <div id="reqWrap" class="req-wrap hidden">
@@ -75,53 +76,84 @@
 
   <!-- ========== 聊天 ========== -->
   <section id="chatView" class="view hidden">
-    <header class="topbar">
-      <div class="back" id="backBtn"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></div>
-      <div class="peer">
-        <div class="avatar peer-avatar" id="peerAvatar"></div>
-        <div class="peer-info">
-          <div class="peer-name" id="peerName">对方</div>
-          <div class="peer-status" id="peerStatus">连接中…</div>
+    <div class="chat-main" id="chatMain">
+      <header class="topbar">
+        <button class="back" id="backBtn" type="button" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></button>
+        <div class="peer">
+          <div class="avatar peer-avatar" id="peerAvatar"></div>
+          <div class="peer-info">
+            <div class="peer-name" id="peerName">对方</div>
+            <div class="peer-status" id="peerStatus">连接中…</div>
+          </div>
         </div>
-      </div>
-      <button id="momentsBtn" class="icon-btn" title="动态"><svg viewBox="0 0 24 24"><rect x="3.8" y="5.6" width="16.4" height="12.8" rx="3"/><circle cx="9" cy="10.4" r="1.35"/><path d="M4.9 17.3l4.1-4.1 2.9 2.7 3.1-3.5 4.3 4.6"/></svg></button>
-      <button id="callBtn" class="icon-btn primary" title="语音通话"><svg viewBox="0 0 24 24"><path d="M6.4 3.6h2.3l1.4 3.6-1.9 1.3a11.4 11.4 0 0 0 6 6l1.3-1.9 3.6 1.4v2.3a2.2 2.2 0 0 1-2.4 2.2C10.7 18 6 13.3 4.2 6a2.2 2.2 0 0 1 2.2-2.4z" fill="currentColor" stroke="none"/></svg></button>
-    </header>
+        <button id="momentsBtn" class="icon-btn" type="button" title="动态" aria-label="动态"><svg viewBox="0 0 24 24"><rect x="3.8" y="5.6" width="16.4" height="12.8" rx="3"/><circle cx="9" cy="10.4" r="1.35"/><path d="M4.9 17.3l4.1-4.1 2.9 2.7 3.1-3.5 4.3 4.6"/></svg></button>
+        <button id="callBtn" class="icon-btn" type="button" title="语音通话" aria-label="语音通话"><svg viewBox="0 0 24 24"><path d="M6.4 3.6h2.3l1.4 3.6-1.9 1.3a11.4 11.4 0 0 0 6 6l1.3-1.9 3.6 1.4v2.3a2.2 2.2 0 0 1-2.4 2.2C10.7 18 6 13.3 4.2 6a2.2 2.2 0 0 1 2.2-2.4z" fill="currentColor" stroke="none"/></svg></button>
+      </header>
 
-    <div id="msgList" class="msg-list"></div>
+      <div id="msgList" class="msg-list"></div>
 
-    <!-- 动态 -->
-    <div id="momentsView" class="moments hidden">
-      <div class="moment-compose">
-        <textarea id="momentText" class="moment-text" maxlength="1000" rows="2" placeholder="想分享点什么…"></textarea>
-        <div id="momentPics" class="moment-pics"></div>
-        <div class="moment-actions">
-          <button id="momentPicBtn" class="btn-mini ghost"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.6" y="5.8" width="16.8" height="12.4" rx="3"/><circle cx="8.9" cy="10.6" r="1.3"/><path d="M4.8 17.2l4-4 2.8 2.6 3-3.4 4.2 4.4"/></svg>加图</button>
-          <button id="momentSend" class="btn-mini">发布</button>
+      <!-- 动态 -->
+      <div id="momentsView" class="moments hidden">
+        <div class="moment-compose">
+          <textarea id="momentText" class="moment-text" maxlength="1000" rows="2" placeholder="想分享点什么…"></textarea>
+          <div id="momentPics" class="moment-pics"></div>
+          <div class="moment-actions">
+            <button id="momentPicBtn" class="btn-mini ghost" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.6" y="5.8" width="16.8" height="12.4" rx="3"/><circle cx="8.9" cy="10.6" r="1.3"/><path d="M4.8 17.2l4-4 2.8 2.6 3-3.4 4.2 4.4"/></svg>加图</button>
+            <button id="momentSend" class="btn-mini" type="button">发布</button>
+          </div>
         </div>
+        <div id="momentList" class="moment-list"></div>
       </div>
-      <div id="momentList" class="moment-list"></div>
+      <input type="file" id="momentPicker" class="visually-hidden" accept="image/*" multiple>
+
+      <footer id="inputbar" class="inputbar">
+        <button id="voiceToggle" class="input-btn" type="button" title="切换语音输入" aria-label="切换语音输入">
+          <svg class="ico-mic" viewBox="0 0 24 24"><rect x="9" y="2.8" width="6" height="10.4" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0"/><path d="M12 18v3.2"/></svg>
+          <svg class="ico-key" viewBox="0 0 24 24"><rect x="2.8" y="6.4" width="18.4" height="11.2" rx="2.6"/><path d="M7 10.4h.01M11 10.4h.01M15 10.4h.01M17 10.4h.01M8 14.2h8"/></svg>
+        </button>
+
+        <input id="textInput" class="text-input" type="text" placeholder="发消息…" autocomplete="off" enterkeyhint="send">
+
+        <button id="voiceBar" class="voice-bar hidden" type="button">按住 说话</button>
+
+        <button id="emojiBtn" class="input-btn" type="button" title="表情" aria-label="表情"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M8.4 14.4a4.2 4.2 0 0 0 7.2 0"/><circle cx="9.3" cy="9.8" r="1" fill="currentColor" stroke="none"/><circle cx="14.7" cy="9.8" r="1" fill="currentColor" stroke="none"/></svg></button>
+        <button id="moreBtn" class="input-btn" type="button" title="更多" aria-label="更多"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M12 8.2v7.6M8.2 12h7.6"/></svg></button>
+        <button id="sendBtn" class="send-btn hidden" type="button">发送</button>
+
+        <div id="emojiPanel" class="emoji-panel hidden"></div>
+        <div id="morePanel" class="more-panel hidden">
+          <button class="more-cell" id="albumBtn" type="button">
+            <span class="more-ico"><svg viewBox="0 0 24 24"><rect x="3.6" y="5.8" width="16.8" height="12.4" rx="3"/><circle cx="8.9" cy="10.6" r="1.3"/><path d="M4.8 17.2l4-4 2.8 2.6 3-3.4 4.2 4.4"/></svg></span>
+            <span class="more-txt">相册</span>
+          </button>
+          <button class="more-cell" id="cameraBtn" type="button">
+            <span class="more-ico"><svg viewBox="0 0 24 24"><path d="M4 7.6h2.6L8 5.6h8l1.4 2H20a1.4 1.4 0 0 1 1.4 1.4v9.4A1.4 1.4 0 0 1 20 19.8H4a1.4 1.4 0 0 1-1.4-1.4V9A1.4 1.4 0 0 1 4 7.6z"/><circle cx="12" cy="13.4" r="3.2"/></svg></span>
+            <span class="more-txt">拍照</span>
+          </button>
+          <button class="more-cell" id="fileBtn" type="button">
+            <span class="more-ico"><svg viewBox="0 0 24 24"><path d="M15.6 7.4 8.9 14a2.6 2.6 0 0 0 3.7 3.7l6.6-6.6a4.6 4.6 0 0 0-6.5-6.5L5.9 11a6.6 6.6 0 0 0 9.3 9.3l3.8-3.8"/></svg></span>
+            <span class="more-txt">文件</span>
+          </button>
+        </div>
+      </footer>
     </div>
-    <input type="file" id="momentPicker" class="hidden" accept="image/*" multiple>
 
-    <footer id="inputbar" class="inputbar">
-      <button id="micBtn" class="input-btn" title="按住说话"><svg viewBox="0 0 24 24"><rect x="9" y="2.8" width="6" height="10.4" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0"/><path d="M12 18v3.2"/></svg></button>
-      <button id="imgBtn" class="input-btn" title="发送照片"><svg viewBox="0 0 24 24"><path d="M4 7.6h2.6L8 5.6h8l1.4 2H20a1.4 1.4 0 0 1 1.4 1.4v9.4A1.4 1.4 0 0 1 20 19.8H4a1.4 1.4 0 0 1-1.4-1.4V9A1.4 1.4 0 0 1 4 7.6z"/><circle cx="12" cy="13.4" r="3.2"/></svg></button>
-      <button id="fileBtn" class="input-btn" title="发送文件"><svg viewBox="0 0 24 24"><path d="M15.6 7.4 8.9 14a2.6 2.6 0 0 0 3.7 3.7l6.6-6.6a4.6 4.6 0 0 0-6.5-6.5L5.9 11a6.6 6.6 0 0 0 9.3 9.3l3.8-3.8"/></svg></button>
-      <button id="emojiBtn" class="input-btn" title="表情"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M8.4 14.4a4.2 4.2 0 0 0 7.2 0"/><circle cx="9.3" cy="9.8" r="1" fill="currentColor" stroke="none"/><circle cx="14.7" cy="9.8" r="1" fill="currentColor" stroke="none"/></svg></button>
-      <input id="textInput" class="text-input" type="text" placeholder="输入消息…" autocomplete="off" enterkeyhint="send">
-      <button id="sendBtn" class="send-btn hidden">发送</button>
-
-      <div id="emojiPanel" class="emoji-panel hidden"></div>
-
-      <div id="recordingOverlay" class="recording hidden">
-        <div class="rec-order">松开发送 · 上滑取消</div>
-        <div class="rec-timer" id="recTimer">0:00</div>
-      </div>
-    </footer>
-    <input type="file" id="filePicker" class="hidden" accept="*">
-    <input type="file" id="imgPicker" class="hidden" accept="image/*">
+    <!-- 宽屏(平板/桌面)未选会话时的占位 -->
+    <div class="chat-empty" id="chatEmpty">
+      <div class="chat-empty-ico"><svg viewBox="0 0 24 24"><path d="M20.4 12.6c0 3.9-3.8 7-8.4 7-1 0-2-.1-2.9-.4L4.6 20.6l1.3-3.5c-1.5-1.2-2.3-2.7-2.3-4.5 0-3.9 3.8-7 8.4-7s8.4 3.1 8.4 7z"/></svg></div>
+      <div class="chat-empty-txt">从左侧选择一个好友开始聊天</div>
+    </div>
   </section>
+</div>
+
+<!-- ===== 录音浮层 ===== -->
+<div id="recordingOverlay" class="rec-overlay hidden">
+  <div class="rec-card" id="recCard">
+    <div class="rec-bars" id="recBars"></div>
+    <div class="rec-timer" id="recTimer">0:00</div>
+    <div class="rec-hint" id="recHint">手指上滑，取消发送</div>
+  </div>
+  <div class="rec-cancel-zone" id="recCancelZone">松开手指，取消发送</div>
 </div>
 
 <!-- ===== 站内通知横幅 ===== -->
@@ -136,11 +168,15 @@
 
 <!-- ===== 语音通话界面 ===== -->
 <div id="callOverlay" class="call-screen hidden">
-  <div class="call-aurora"></div>
   <div class="call-inner">
     <div class="call-head">
+      <button id="callNoiseBtn" class="call-chip" type="button" aria-pressed="true" title="通话降噪">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 10.2v3.6M8 7.4v9.2M12 4.6v14.8M16 7.4v9.2M20 10.2v3.6"/></svg>
+        <span id="callNoiseLabel">降噪 开</span>
+      </button>
       <span class="call-kicker" id="callKicker">语音通话</span>
-      <button id="callMinBtn" class="call-min-btn hidden" title="缩小为小窗"><svg viewBox="0 0 24 24"><path d="M9.8 4.2v5.4H4.4"/><path d="M14.2 19.8v-5.4h5.4"/><path d="M9.8 9.6 4 3.8"/><path d="M14.2 14.4 20 20.2"/></svg></button>
+      <button id="callMinBtn" class="call-min-btn hidden" type="button" title="缩小为小窗" aria-label="缩小为小窗"><svg viewBox="0 0 24 24"><path d="M9.8 4.2v5.4H4.4"/><path d="M14.2 19.8v-5.4h5.4"/><path d="M9.8 9.6 4 3.8"/><path d="M14.2 14.4 20 20.2"/></svg></button>
+      <span class="call-head-spacer" id="callHeadSpacer"></span>
     </div>
 
     <div class="call-mini">
@@ -152,8 +188,8 @@
         </div>
       </div>
       <div class="mini-acts">
-        <button id="miniRestore" class="mini-btn" title="展开">展开</button>
-        <button id="miniHangup" class="mini-btn danger" title="挂断">挂断</button>
+        <button id="miniRestore" class="mini-btn" type="button">展开</button>
+        <button id="miniHangup" class="mini-btn danger" type="button">挂断</button>
       </div>
     </div>
 
@@ -168,17 +204,17 @@
 
     <div class="call-controls">
       <div class="ctl">
-        <button id="callReject" class="ctl-btn danger hidden"><svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6"/><path d="M17.6 6.4 6.4 17.6"/></svg></button>
-        <button id="callMute" class="ctl-btn hidden"><svg viewBox="0 0 24 24"><rect x="9" y="2.8" width="6" height="10.4" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0"/><path d="M12 18v3.2"/><path class="slash" d="M3.4 3.4 20.6 20.6"/></svg></button>
+        <button id="callReject" class="ctl-btn danger hidden" type="button" aria-label="拒绝"><svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6"/><path d="M17.6 6.4 6.4 17.6"/></svg></button>
+        <button id="callMute" class="ctl-btn hidden" type="button" aria-label="静音"><svg viewBox="0 0 24 24"><rect x="9" y="2.8" width="6" height="10.4" rx="3"/><path d="M5.2 11.2a6.8 6.8 0 0 0 13.6 0"/><path d="M12 18v3.2"/><path class="slash" d="M3.4 3.4 20.6 20.6"/></svg></button>
         <span class="ctl-label" id="ctlLeftLabel"></span>
       </div>
       <div class="ctl">
-        <button id="callAccept" class="ctl-btn accept hidden"><svg viewBox="0 0 24 24"><path d="M5 13l4.6 4.6L19 7"/></svg></button>
-        <button id="callHangup" class="ctl-btn danger hidden"><svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6"/><path d="M17.6 6.4 6.4 17.6"/></svg></button>
+        <button id="callAccept" class="ctl-btn accept hidden" type="button" aria-label="接听"><svg viewBox="0 0 24 24"><path d="M5 13l4.6 4.6L19 7"/></svg></button>
+        <button id="callHangup" class="ctl-btn danger hidden" type="button" aria-label="挂断"><svg viewBox="0 0 24 24"><path d="M6.4 6.4 17.6 17.6"/><path d="M17.6 6.4 6.4 17.6"/></svg></button>
         <span class="ctl-label" id="ctlCenterLabel"></span>
       </div>
       <div class="ctl">
-        <button id="callSpeaker" class="ctl-btn hidden"><svg viewBox="0 0 24 24"><path d="M4 9.4h3.2L11.6 6v12L7.2 14.6H4z"/><path d="M15.6 9.2a4 4 0 0 1 0 5.6"/><path d="M18.2 6.6a7.6 7.6 0 0 1 0 10.8"/></svg></button>
+        <button id="callSpeaker" class="ctl-btn hidden" type="button" aria-label="免提"><svg viewBox="0 0 24 24"><path d="M4 9.4h3.2L11.6 6v12L7.2 14.6H4z"/><path d="M15.6 9.2a4 4 0 0 1 0 5.6"/><path d="M18.2 6.6a7.6 7.6 0 0 1 0 10.8"/></svg></button>
         <span class="ctl-label" id="ctlRightLabel"></span>
       </div>
     </div>
@@ -196,7 +232,7 @@
         <div class="me-card-name" id="settingsName">我</div>
         <div class="me-card-id">我的 ID <b id="settingsId">------</b></div>
       </div>
-      <button id="copyIdBtn" class="btn-mini ghost">复制</button>
+      <button id="copyIdBtn" class="btn-mini ghost" type="button">复制</button>
     </div>
 
     <div class="setting-row">
@@ -206,7 +242,7 @@
       </div>
       <div class="setting-actions">
         <span class="avatar avatar-preview" id="myAvatarPrev"></span>
-        <button id="pickAvatarBtn" class="btn-mini">更换</button>
+        <button id="pickAvatarBtn" class="btn-mini" type="button">更换</button>
       </div>
     </div>
 
@@ -216,18 +252,8 @@
         <div class="setting-sub">仅自己可见</div>
       </div>
       <div class="setting-actions">
-        <button id="pickBgBtn" class="btn-mini">更换</button>
-        <button id="resetBgBtn" class="btn-mini ghost">恢复</button>
-      </div>
-    </div>
-
-    <div class="setting-row">
-      <div>
-        <div class="setting-label">通话降噪</div>
-        <div class="setting-sub">过滤键盘声、风扇声等环境噪音，通话中也可切换</div>
-      </div>
-      <div class="setting-actions">
-        <button id="noiseToggle" class="switch" aria-pressed="true"><span class="knob"></span></button>
+        <button id="pickBgBtn" class="btn-mini" type="button">更换</button>
+        <button id="resetBgBtn" class="btn-mini ghost" type="button">恢复</button>
       </div>
     </div>
 
@@ -237,27 +263,53 @@
         <div class="setting-sub" id="notifySub">开启后即使切到别的应用也能收到提醒</div>
       </div>
       <div class="setting-actions">
-        <button id="notifyToggle" class="switch" aria-pressed="false"><span class="knob"></span></button>
+        <button id="notifyToggle" class="switch" type="button" aria-pressed="false"><span class="knob"></span></button>
       </div>
     </div>
 
     <div class="setting-row">
       <div>
         <div class="setting-label">后台推送</div>
-        <div class="setting-sub" id="pushSub">关闭页面后仍可收到消息与来电（需允许浏览器通知）</div>
+        <div class="setting-sub" id="pushSub">关闭页面后仍可收到消息与来电</div>
       </div>
       <div class="setting-actions">
-        <button id="pushBtn" class="btn-mini">开启</button>
+        <button id="pushBtn" class="btn-mini" type="button">开启</button>
       </div>
     </div>
 
+    <div class="setting-row" id="siteRow">
+      <div>
+        <div class="setting-label">访问地址</div>
+        <div class="setting-sub" id="siteSub">请通过这个地址打开，通知和拍照才能用</div>
+      </div>
+      <div class="setting-actions">
+        <button id="siteCopyBtn" class="btn-mini ghost" type="button">复制</button>
+      </div>
+    </div>
+
+    <details class="help" id="notifyHelp">
+      <summary>怎么在手机上开通知？</summary>
+      <ol>
+        <li>用手机浏览器打开上面的「访问地址」（必须是 <b>https</b> 开头）。</li>
+        <li>在本页「后台推送」点「开启」，浏览器弹窗时选<b>允许</b>。</li>
+        <li><b>iPhone / iPad</b>：Safari 底部「分享」→「添加到主屏幕」，之后从主屏幕图标打开才有推送（需 iOS 16.4 及以上）。</li>
+        <li>安卓 / Edge / Chrome：允许通知后，直接退到后台即可收到。</li>
+        <li>如果系统里把浏览器通知关了，请在手机「设置 → 通知」里给浏览器打开。</li>
+      </ol>
+    </details>
+
     <div class="sheet-actions">
-      <button id="settingsClose" class="btn-mini ghost">关闭</button>
+      <button id="settingsClose" class="btn-mini ghost" type="button">关闭</button>
     </div>
   </div>
 </div>
-<input type="file" id="avatarPicker" class="hidden" accept="image/*">
-<input type="file" id="bgPicker" class="hidden" accept="image/*">
+
+<!-- 视觉隐藏的文件选择器：用 opacity/尺寸隐藏而不是 display:none，iOS 才稳定拉起相机 -->
+<input type="file" id="avatarPicker" class="visually-hidden" accept="image/*">
+<input type="file" id="bgPicker" class="visually-hidden" accept="image/*">
+<input type="file" id="imgPicker" class="visually-hidden" accept="image/*">
+<input type="file" id="cameraPicker" class="visually-hidden" accept="image/*" capture="environment">
+<input type="file" id="filePicker" class="visually-hidden" accept="*">
 
 <!-- ===== 头像裁剪器 ===== -->
 <div id="cropOverlay" class="sheet-overlay hidden">
@@ -265,17 +317,17 @@
     <div class="crop-title">调整头像</div>
     <div class="crop-stage" id="cropStage">
       <img id="cropImg" alt="">
-      <div class="crop-box" id="cropBox"><span class="crop-grip grip-nw"></span><span class="crop-grip grip-ne"></span><span class="crop-grip grip-sw"></span><span class="crop-grip grip-se"></span></div>
-      <div class="crop-hint">拖动移动 · 缩放框调整大小</div>
+      <div class="crop-box" id="cropBox"><span class="crop-handle" id="cropHandle"></span></div>
+      <div class="crop-hint">已自动选好位置，可拖动微调</div>
     </div>
     <div class="crop-actions">
-      <button id="cropCancel" class="btn-mini ghost">取消</button>
-      <button id="cropConfirm" class="btn-mini">确定</button>
+      <button id="cropCancel" class="btn-mini ghost" type="button">取消</button>
+      <button id="cropConfirm" class="btn-mini" type="button">确定</button>
     </div>
   </div>
 </div>
 
 <div id="toast" class="toast"></div>
-<script src="/app.js?v=7"></script>
+<script src="/app.js?v=8"></script>
 </body>
 </html>

@@ -24,6 +24,21 @@ const MAX_CONV_HISTORY = 300; // 每个会话保留最近 300 条
 const MAX_MOMENTS = 100; // 每个会话保留最近 100 条动态
 const MAX_FRIENDS = 200;
 
+// 规范访问地址: 手机端必须走 HTTPS 才能开通知 / 拍照 / 后台推送。
+// 通过 IP 或 http 直接访问时, 一律 302 到规范地址, 避免用户卡在「不支持通知」的非安全上下文。
+const PUBLIC_HOST = (process.env.PUBLIC_HOST || 'chat.htyiybb.top').replace(/^https?:\/\//, '').replace(/\/.*$/, '');
+const LOCAL_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]', '::1', 'lovechat']);
+
+/** 这次请求是否已经处于规范 HTTPS 站点上 */
+function isCanonical(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
+  const host = String(req.headers.host || '').toLowerCase();
+  const name = host.replace(/:\d+$/, '');
+  if (LOCAL_HOSTS.has(name)) return true; // 本机自测 / 健康检查
+  if (!PUBLIC_HOST) return true;
+  return name === PUBLIC_HOST && proto === 'https';
+}
+
 // ---------- 持久化 ----------
 // users: userId -> { id, name, avatar, createdAt, lastSeen, friends[], incoming[], outgoing[], unread{} }
 // keys:  sha256(设备 token) -> userId
@@ -104,6 +119,21 @@ function saveFile(buf, ext) {
 
 // 在静态服务之前插入上传/下载路由
 server.on('request', (req, res) => {
+  // 非规范地址(IP / 明文 http)一律跳到 HTTPS 站点, 保证手机端处于安全上下文
+  if (!isCanonical(req)) {
+    const target = `https://${PUBLIC_HOST}${req.url || '/'}`;
+    res.writeHead(302, { Location: target, 'Cache-Control': 'no-store' });
+    return res.end(`Redirecting to ${target}`);
+  }
+
+  if (req.method === 'GET' && req.url === '/api/info') {
+    res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+    return res.end(JSON.stringify({
+      canonical: PUBLIC_HOST ? `https://${PUBLIC_HOST}/` : '',
+      push: !!pushService,
+    }));
+  }
+
   if (req.method === 'POST' && req.url === '/api/upload') {
     const chunks = [];
     let size = 0;

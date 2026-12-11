@@ -9,6 +9,7 @@ import { loadVapid, decryptPayload, b64url } from '../src/push.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import http from 'node:http';
 
 const PORT = process.env.E2E_PORT || 8127;
 const BASE = `http://127.0.0.1:${PORT}`;
@@ -76,7 +77,12 @@ before(async () => {
   tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lovechat-e2e-'));
   server = spawn(process.execPath, ['src/server.js'], {
     cwd: path.join(import.meta.dirname, '..'),
-    env: { ...process.env, PORT: String(PORT), DATA_FILE: path.join(tmpDir, 'messages.json') },
+    env: {
+      ...process.env,
+      PORT: String(PORT),
+      DATA_FILE: path.join(tmpDir, 'messages.json'),
+      PUBLIC_HOST: 'chat.example.test',
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   server.stderr.on('data', (d) => process.stderr.write(`[server] ${d}`));
@@ -385,4 +391,49 @@ test('后台推送: 非法订阅被忽略', async () => {
   await new Promise((r) => setTimeout(r, 150));
   assert.equal(a.msgs.filter((m) => m.type === 'pushReady').length, 0, 'http 端点不应被接受');
   a.close();
+});
+
+// fetch 不允许覆盖 Host 头, 这里用 http.request 直接发原始请求
+function raw(path, headers = {}) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      { host: '127.0.0.1', port: PORT, path, method: 'GET', headers },
+      (res) => {
+        let body = '';
+        res.on('data', (c) => { body += c; });
+        res.on('end', () => resolve({ status: res.statusCode, location: res.headers.location, body }));
+      },
+    );
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+test('HTTPS: 非规范地址(IP / 明文 http)被 302 到加密站点', async () => {
+  // 用 IP 直连 → 跳
+  const r1 = await raw('/', { Host: '114.132.229.58:8100' });
+  assert.equal(r1.status, 302);
+  assert.equal(r1.location, 'https://chat.example.test/');
+
+  // 域名对了但不是 https(没有 X-Forwarded-Proto) → 仍然跳
+  const r2 = await raw('/style.css', { Host: 'chat.example.test' });
+  assert.equal(r2.status, 302);
+  assert.equal(r2.location, 'https://chat.example.test/style.css');
+
+  // 规范站点 + https → 正常放行
+  const r3 = await raw('/healthz', { Host: 'chat.example.test', 'X-Forwarded-Proto': 'https' });
+  assert.equal(r3.status, 200);
+  assert.equal(r3.body, 'ok');
+
+  // 本机自测不受影响
+  const r4 = await raw('/healthz', {});
+  assert.equal(r4.status, 200);
+});
+
+test('HTTPS: /api/info 返回规范地址', async () => {
+  const r = await fetch(`${BASE}/api/info`);
+  assert.equal(r.status, 200);
+  const j = await r.json();
+  assert.equal(j.canonical, 'https://chat.example.test/');
+  assert.equal(j.push, true);
 });

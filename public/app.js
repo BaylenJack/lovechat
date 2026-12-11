@@ -8,31 +8,42 @@ const $ = (id) => document.getElementById(id);
 // ================= 内联图标 =================
 // 与 index.html 里的线性图标风格保持一致(fill/stroke 用属性声明, 覆盖全局 svg 规则)
 const ICON = {
-  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 5.6v12.8l10.2-6.4z" fill="currentColor" stroke="none"/></svg>',
-  pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="7.6" y="5.4" width="3.1" height="13.2" rx="1.5" fill="currentColor" stroke="none"/><rect x="13.3" y="5.4" width="3.1" height="13.2" rx="1.5" fill="currentColor" stroke="none"/></svg>',
   file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3.5H7.5A1.5 1.5 0 0 0 6 5v14a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 19V7.5z"/><path d="M14 3.5V7a1 1 0 0 0 1 1h3"/></svg>',
   heart: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7.3-4.5-7.3-9.3A4.2 4.2 0 0 1 12 7.6a4.2 4.2 0 0 1 7.3 3.1C19.3 15.5 12 20 12 20z"/></svg>',
+  // 语音条: 小喇叭 + 两道声波(播放时第二道会动)
+  wave: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 9.6h2.9l4.3-3.5v11.8l-4.3-3.5H4.6z" fill="currentColor" stroke="none"/><path class="w1" d="M15.4 9.3a3.8 3.8 0 0 1 0 5.4"/><path class="w2" d="M18.2 6.8a7.2 7.2 0 0 1 0 10.4"/></svg>',
 };
 
-/** 切换语音条上的播放/暂停图标 */
-function setPlayIcon(bubble, playing) {
-  const btn = bubble && bubble.querySelector('.v-play');
-  if (!btn) return;
-  btn.innerHTML = playing ? ICON.pause : ICON.play;
-  btn.setAttribute('aria-label', playing ? '暂停语音' : '播放语音');
-}
-
 // ================= 手势锁定 =================
-// 目标: 页面不横向漂移、不被双指/双击缩放放大; 滚动与输入仍照常
+// 目标: 页面不横向漂移、不被双指/双击缩放放大; 纵向滚动与输入照常
 (function lockViewport() {
-  // 双指才开始就拦掉, 避免缩放动画把版面挤歪
+  const canScrollX = (el) => {
+    for (let n = el; n && n !== document.body; n = n.parentElement) {
+      const ox = getComputedStyle(n).overflowX;
+      if (ox === 'auto' || ox === 'scroll') return true;
+    }
+    return false;
+  };
+
+  let sx = 0;
+  let sy = 0;
+
   document.addEventListener('touchstart', (e) => {
-    if (e.touches && e.touches.length > 1) e.preventDefault();
+    if (e.touches && e.touches.length > 1) { e.preventDefault(); return; }
+    const t = e.touches && e.touches[0];
+    if (!t) return;
+    sx = t.clientX;
+    sy = t.clientY;
   }, { passive: false });
 
-  // 双指移动同样拦掉(部分安卓浏览器 touchstart 不生效)
   document.addEventListener('touchmove', (e) => {
-    if (e.touches && e.touches.length > 1) { e.preventDefault(); return; }
+    if (!e.touches) return;
+    if (e.touches.length > 1) { e.preventDefault(); return; }
+    // iOS: 横向为主的拖动一律拦掉, 否则整页会跟着左右橡皮筋晃动
+    const t = e.touches[0];
+    const dx = Math.abs(t.clientX - sx);
+    const dy = Math.abs(t.clientY - sy);
+    if (dx > dy && dx > 6 && !canScrollX(e.target)) e.preventDefault();
   }, { passive: false });
 
   // iOS Safari 的捏合手势
@@ -65,7 +76,10 @@ const KEY = {
   noise: 'lovechat.noise',
   push: 'lovechat.push',
   mini: 'lovechat.callmini',
+  voiceMode: 'lovechat.voicemode',
+  voiceRead: 'lovechat.voiceread',
 };
+
 
 // ================= 身份 =================
 function getToken() {
@@ -113,18 +127,12 @@ let speakerOn = false;
 let noiseOn = localStorage.getItem(KEY.noise) !== '0';
 // 后台推送
 const pushApi = {
-  supported: 'serviceWorker' in navigator && 'PushManager' in window && location.protocol === 'https:',
+  supported: 'serviceWorker' in navigator && 'PushManager' in window && window.isSecureContext,
   reg: null,
   sub: null,
 };
 
-// 录音状态
-let mediaRecorder = null;
-let recChunks = [];
-let recStart = 0;
-let recTimerRaf = null;
-let recStream = null;
-let autoPlayVoice = true;
+// 录音状态见下方「录音」一节
 
 // ================= 小工具 =================
 let toastTimer = null;
@@ -372,10 +380,28 @@ function updateTitleBadge() {
 }
 
 // ================= 视图切换 =================
-function showView(which) {
-  $('friendsView').classList.toggle('hidden', which !== 'friends');
-  $('chatView').classList.toggle('hidden', which !== 'chat');
+// 宽屏(平板 / 桌面)下好友列表与聊天并排常驻, 不再互相隐藏
+const wideMQ = window.matchMedia('(min-width: 760px) and (min-height: 520px)');
+const isWide = () => wideMQ.matches;
+
+function syncLayout() {
+  const wide = isWide();
+  document.body.classList.toggle('wide', wide);
+  const empty = wide && !activePeerId;
+  $('chatView').classList.toggle('is-empty', empty);
+  $('chatEmpty').classList.toggle('hidden', !empty);
 }
+
+function showView(which) {
+  const wide = isWide();
+  $('friendsView').classList.toggle('hidden', !wide && which !== 'friends');
+  $('chatView').classList.toggle('hidden', !wide && which !== 'chat');
+  syncLayout();
+}
+wideMQ.addEventListener('change', () => {
+  showView(peer ? 'chat' : 'friends');
+});
+
 
 // ================= 好友列表渲染 =================
 function renderFriends() {
@@ -588,22 +614,31 @@ function renderMessage(m, isHistory = false, container = null) {
     img.onclick = () => showImagePreview(img.src);
     bubble.appendChild(img);
   } else if (m.kind === 'voice') {
+    // 微信风格: 气泡宽度随时长变化, 喇叭在左, 时长与未读点在气泡外
+    const dur = Math.max(1, Math.round(Number(m.duration) || 0));
+    const wrap = document.createElement('div');
+    wrap.className = 'voice-row';
+
     bubble.classList.add('voice-msg');
-    const dur = m.duration || 0;
-    bubble.innerHTML = `
-      <button class="v-play" type="button" aria-label="播放语音">${ICON.play}</button>
-      <span class="v-track"><span class="v-fill"></span><span class="v-knob"></span></span>
-      <span class="v-time">${fmtDur(dur)}</span>`;
-    bubble.querySelector('.v-play').onclick = (e) => {
-      e.stopPropagation();
-      startVoice(bubble, m);
-    };
-    bubble.querySelector('.v-track').onclick = (e) => {
-      e.stopPropagation();
-      const r = e.currentTarget.getBoundingClientRect();
-      const ratio = r.width ? (e.clientX - r.left) / r.width : 0;
-      startVoice(bubble, m, { ratio });
-    };
+    bubble.style.setProperty('--v-w', `${voiceWidth(dur)}px`);
+    bubble.style.setProperty('--p', '0');
+    bubble.innerHTML = `<span class="v-wave">${ICON.wave}</span><span class="v-prog"></span>`;
+    bubble.setAttribute('role', 'button');
+    bubble.setAttribute('aria-label', `语音 ${dur} 秒`);
+    bubble.onclick = () => startVoice(bubble, m);
+
+    const durEl = document.createElement('span');
+    durEl.className = 'v-dur';
+    durEl.textContent = `${dur}″`;
+    wrap.append(bubble, durEl);
+
+    if (!mine && !isVoiceRead(m.id)) {
+      const dot = document.createElement('i');
+      dot.className = 'v-dot';
+      wrap.appendChild(dot);
+    }
+
+    body.appendChild(wrap);
     if (!isHistory && mine && m.url && autoPlayVoice) {
       autoPlayVoice = false;
       startVoice(bubble, m);
@@ -621,7 +656,7 @@ function renderMessage(m, isHistory = false, container = null) {
     };
   }
 
-  body.appendChild(bubble);
+  if (!bubble.parentElement) body.appendChild(bubble);
   row.appendChild(body);
   parent.appendChild(row);
 }
@@ -638,6 +673,20 @@ function showImagePreview(src) {
 
 // ================= 语音条播放 =================
 let voicePlayer = null;
+const voiceRead = new Set(JSON.parse(localStorage.getItem(KEY.voiceRead) || '[]').slice(-300));
+
+function isVoiceRead(id) { return voiceRead.has(id); }
+function markVoiceRead(id) {
+  if (!id || voiceRead.has(id)) return;
+  voiceRead.add(id);
+  if (voiceRead.size > 300) voiceRead.delete(voiceRead.values().next().value);
+  try { localStorage.setItem(KEY.voiceRead, JSON.stringify([...voiceRead])); } catch { /* 忽略 */ }
+}
+
+// 气泡宽度随时长变化: 1 秒最窄, 60 秒封顶
+function voiceWidth(dur) {
+  return Math.round(Math.min(214, 78 + Math.min(dur, 60) * 2.25));
+}
 
 function fmtDur(sec) {
   const s = Math.max(0, Math.round(Number(sec) || 0));
@@ -649,11 +698,9 @@ function stopVoice() {
   const vp = voicePlayer;
   voicePlayer = null;
   try { vp.audio.pause(); } catch { /* 忽略 */ }
-  vp.bubble.classList.remove('playing', 'seeking');
-  setPlayIcon(vp.bubble, false);
-  if (vp.fill) vp.fill.style.width = '0%';
-  if (vp.knob) vp.knob.style.left = '0%';
-  if (vp.time) vp.time.textContent = fmtDur(vp.dur);
+  vp.bubble.classList.remove('playing');
+  vp.bubble.style.setProperty('--p', '0');
+  if (vp.durEl) vp.durEl.textContent = `${vp.dur}″`;
 }
 
 function voiceTotal(vp) {
@@ -664,75 +711,58 @@ function voiceTotal(vp) {
 function paintVoice(vp, cur) {
   const total = voiceTotal(vp) || 1;
   const p = Math.max(0, Math.min(1, cur / total));
-  if (vp.fill) vp.fill.style.width = (p * 100).toFixed(2) + '%';
-  if (vp.knob) vp.knob.style.left = (p * 100).toFixed(2) + '%';
-  if (vp.time) {
-    vp.time.textContent = cur > 0.15 ? fmtDur(Math.max(0, total - cur)) : fmtDur(vp.dur || total);
-  }
+  vp.bubble.style.setProperty('--p', p.toFixed(4));
+  if (vp.durEl) vp.durEl.textContent = `${Math.max(1, Math.ceil(total - cur))}″`;
 }
 
-function startVoice(bubble, m, opts = {}) {
+function startVoice(bubble, m) {
   const src = m.url || ('data:' + (m.mime || 'audio/webm') + ';base64,' + (m.data || ''));
   if (!src) return null;
 
   // 同一气泡: 播放中则暂停, 暂停则续播
   if (voicePlayer && voicePlayer.bubble === bubble) {
     const vp = voicePlayer;
-    if (opts.ratio != null) {
-      const total = voiceTotal(vp);
-      if (total) { vp.audio.currentTime = Math.max(0, Math.min(total - 0.08, total * opts.ratio)); paintVoice(vp, vp.audio.currentTime); }
-      if (vp.audio.paused) vp.audio.play().catch(() => {});
-      bubble.classList.add('playing');
-      return vp.audio;
-    }
     if (vp.audio.paused) {
       vp.audio.play().catch(() => {});
       bubble.classList.add('playing');
-      setPlayIcon(bubble, true);
     } else {
       vp.audio.pause();
       bubble.classList.remove('playing');
-      setPlayIcon(bubble, false);
     }
     return vp.audio;
   }
 
   stopVoice();
+
   const audio = new Audio(src);
+  const row = bubble.parentElement;
   const vp = {
     audio,
     bubble,
-    dur: m.duration || 0,
-    fill: bubble.querySelector('.v-fill'),
-    knob: bubble.querySelector('.v-knob'),
-    time: bubble.querySelector('.v-time'),
+    dur: Math.max(1, Math.round(Number(m.duration) || 0)),
+    durEl: row ? row.querySelector('.v-dur') : null,
+    dot: row ? row.querySelector('.v-dot') : null,
   };
   voicePlayer = vp;
   bubble.classList.add('playing');
-  setPlayIcon(bubble, true);
+  // 听过就去掉未读小红点
+  if (vp.dot) { vp.dot.remove(); vp.dot = null; }
+  markVoiceRead(m.id);
 
   audio.onloadedmetadata = () => paintVoice(vp, audio.currentTime || 0);
   audio.ontimeupdate = () => paintVoice(vp, audio.currentTime);
   audio.onended = () => {
     bubble.classList.remove('playing');
-    setPlayIcon(bubble, false);
-    paintVoice(vp, 0);
+    bubble.style.setProperty('--p', '0');
+    if (vp.durEl) vp.durEl.textContent = `${vp.dur}″`;
     if (voicePlayer === vp) voicePlayer = null;
   };
   audio.onerror = () => {
     bubble.classList.remove('playing');
-    setPlayIcon(bubble, false);
+    bubble.style.setProperty('--p', '0');
     if (voicePlayer === vp) voicePlayer = null;
     toast('语音播放失败');
   };
-
-  if (opts.ratio != null) {
-    const seek = () => {
-      const total = voiceTotal(vp);
-      if (total) audio.currentTime = Math.max(0, Math.min(total - 0.08, total * opts.ratio));
-    };
-    if (audio.readyState >= 1) seek(); else audio.onloadedmetadata = () => { seek(); paintVoice(vp, audio.currentTime); };
-  }
 
   audio.play().catch(() => { /* 移动端首次需用户手势, 点击本身即手势 */ });
   return audio;
@@ -868,73 +898,182 @@ function updateNotifyUI() {
   const sw = $('notifyToggle');
   if (sw) sw.classList.toggle('on', notifyOn);
   if (sw) sw.setAttribute('aria-pressed', notifyOn ? 'true' : 'false');
-  const dot = $('notifyDot');
-  if (dot) dot.classList.toggle('hidden', notifyOn);
   const sub = $('notifySub');
   if (sub) {
-    sub.textContent = notifyOn
-      ? (notifyPermission() === 'granted' ? '已开启系统通知与提示音' : '已开启站内提醒与提示音')
-      : '开启后即使切到别的应用也能收到提醒';
+    if (!window.isSecureContext) {
+      sub.textContent = '当前不是加密连接，系统通知不可用';
+    } else {
+      sub.textContent = notifyOn
+        ? (notifyPermission() === 'granted' ? '已开启系统通知与提示音' : '已开启站内提醒与提示音')
+        : '开启后即使切到别的应用也能收到提醒';
+    }
   }
 }
 
 // 首次交互解锁音频(移动端必须)
 document.addEventListener('pointerdown', () => ensureAudioCtx(), { once: true });
 
-// ================= 录音 =================
+// ================= 录音(按住说话) =================
 let isRecording = false;
-function startRecording() {
+let recStream = null;
+let mediaRecorder = null;
+let recChunks = [];
+let recStart = 0;
+let recTimerRaf = null;
+let recMeterRaf = null;
+let recCtx = null;
+let recAnalyser = null;
+let recHolding = false;   // 手指是否还按着
+let recCancel = false;    // 是否已滑到取消区
+let recSeq = 0;
+let autoPlayVoice = true;
+const REC_MAX = 60;
+
+function buildRecBars() {
+  const box = $('recBars');
+  if (box.childElementCount) return;
+  for (let i = 0; i < 22; i++) box.appendChild(document.createElement('i'));
+}
+
+function showRecOverlay() {
+  buildRecBars();
+  $('recordingOverlay').classList.remove('hidden');
+  $('recCard').classList.remove('cancel');
+  $('recCancelZone').classList.remove('on');
+  $('recTimer').textContent = '0:00';
+  $('recHint').textContent = '手指上滑，取消发送';
+  for (const b of $('recBars').children) b.style.height = '6px';
+}
+
+function hideRecOverlay() {
+  $('recordingOverlay').classList.add('hidden');
+}
+
+function setRecCancel(on) {
+  if (recCancel === on) return;
+  recCancel = on;
+  $('recCard').classList.toggle('cancel', on);
+  $('recCancelZone').classList.toggle('on', on);
+  $('recHint').textContent = on ? '松开手指，取消发送' : '手指上滑，取消发送';
+  const bar = $('voiceBar');
+  bar.classList.toggle('cancel', on);
+  if (recHolding) bar.textContent = on ? '松开 取消' : '松开 发送';
+}
+
+// 实时音量条: 用 AnalyserNode 取中低频能量, 中间高两侧低
+function startRecMeter(stream) {
+  try {
+    recCtx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = recCtx.createMediaStreamSource(stream);
+    recAnalyser = recCtx.createAnalyser();
+    recAnalyser.fftSize = 256;
+    src.connect(recAnalyser);
+    const buf = new Uint8Array(recAnalyser.frequencyBinCount);
+    const bars = [...$('recBars').children];
+    const mid = (bars.length - 1) / 2;
+    const loop = () => {
+      if (!isRecording || !recAnalyser) return;
+      recAnalyser.getByteFrequencyData(buf);
+      let sum = 0;
+      for (let i = 2; i < 42; i++) sum += buf[i];
+      const level = Math.min(1, sum / (40 * 170));
+      bars.forEach((b, i) => {
+        const dist = Math.abs(i - mid) / mid;
+        b.style.height = Math.round(6 + level * 50 * (1 - dist * 0.72)) + 'px';
+      });
+      recMeterRaf = requestAnimationFrame(loop);
+    };
+    recMeterRaf = requestAnimationFrame(loop);
+  } catch { /* 没有可视化也不影响录音 */ }
+}
+
+function stopRecMeter() {
+  if (recMeterRaf) cancelAnimationFrame(recMeterRaf);
+  recMeterRaf = null;
+  recAnalyser = null;
+  if (recCtx) { try { recCtx.close(); } catch { /* 忽略 */ } recCtx = null; }
+}
+
+async function startRecording() {
   if (isRecording) return;
-  navigator.mediaDevices.getUserMedia({ audio: audioConstraints() })
-    .then((stream) => {
-      recStream = stream;
-      recChunks = [];
-      recStart = Date.now();
-      const mime = MediaRecorder.isTypeSupported('audio/webm') ? 'audio/webm' : '';
-      mediaRecorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined);
-      mediaRecorder.ondataavailable = (e) => { if (e.data.size > 0) recChunks.push(e.data); };
-      mediaRecorder.onstop = () => {
-        stream.getTracks().forEach((t) => t.stop());
-        isRecording = false;
-      };
-      mediaRecorder.start();
-      isRecording = true;
-      $('recordingOverlay').classList.remove('hidden');
-      $('recTimer').textContent = '0:00';
-      recTimerRaf = requestAnimationFrame(tickRecTimer);
-    })
-    .catch(() => toast('无法访问麦克风'));
+  const seq = ++recSeq;
+  recHolding = true;
+  recCancel = false;
+  showRecOverlay();
+
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
+  } catch {
+    if (seq === recSeq) {
+      recHolding = false;
+      hideRecOverlay();
+      toast('无法访问麦克风');
+    }
+    return;
+  }
+  // 授权期间手指已经松开 / 又重新按了一次
+  if (!recHolding || seq !== recSeq) { stream.getTracks().forEach((t) => t.stop()); return; }
+
+  recStream = stream;
+  recChunks = [];
+  recStart = Date.now();
+  // iOS Safari 不支持 webm, 优先挑它能录的容器
+  const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg']
+    .find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+  try { mediaRecorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
+  catch { mediaRecorder = new MediaRecorder(stream); }
+  mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) recChunks.push(e.data); };
+  mediaRecorder.start();
+  isRecording = true;
+  startRecMeter(stream);
+  tickRecTimer();
 }
 
 function tickRecTimer() {
   if (!isRecording) return;
   const sec = Math.floor((Date.now() - recStart) / 1000);
   $('recTimer').textContent = `0:${String(sec).padStart(2, '0')}`;
-  if (sec >= 60) { stopRecording(true); return; }
+  if (!recCancel) {
+    $('recHint').textContent = sec >= REC_MAX - 10 ? `还能说 ${REC_MAX - sec} 秒` : '手指上滑，取消发送';
+  }
+  if (sec >= REC_MAX) { stopRecording(true); return; }
   recTimerRaf = requestAnimationFrame(tickRecTimer);
 }
 
 function stopRecording(sendIt = true) {
-  if (!isRecording) return;
+  recHolding = false;
+  recSeq++;
   cancelAnimationFrame(recTimerRaf);
-  $('recordingOverlay').classList.add('hidden');
+  stopRecMeter();
+  if (!isRecording || !mediaRecorder) { hideRecOverlay(); return; }
+  isRecording = false;
+
+  const mr = mediaRecorder;
   const stream = recStream;
-  mediaRecorder.onstop = () => {
-    stream.getTracks().forEach((t) => t.stop());
-    recStream = null;
-    isRecording = false;
+  const chunks = recChunks;
+  const dur = Math.max(1, Math.round((Date.now() - recStart) / 1000));
+  recStream = null;
+  mediaRecorder = null;
+  recChunks = [];
+
+  mr.onstop = () => {
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    hideRecOverlay();
     if (!sendIt || !peer) return;
-    const dur = Math.max(1, Math.round((Date.now() - recStart) / 1000));
-    const blob = new Blob(recChunks, { type: mediaRecorder.mimeType || 'audio/webm' });
-    toast('上传语音…');
-    uploadFile(new File([blob], 'voice.webm', { type: blob.type }))
+    const type = mr.mimeType || 'audio/webm';
+    const ext = /mp4|aac|m4a/.test(type) ? '.m4a' : /ogg/.test(type) ? '.ogg' : '.webm';
+    const blob = new Blob(chunks, { type });
+    toast('发送中…');
+    uploadFile(new File([blob], `voice${ext}`, { type }))
       .then((url) => {
-        send({ type: 'file', to: peer.id, kind: 'voice', name: 'voice.webm', url, mime: blob.type || 'audio/webm', duration: dur });
+        send({ type: 'file', to: peer.id, kind: 'voice', name: `voice${ext}`, url, mime: type, duration: dur });
       })
       .catch(() => toast('语音上传失败'));
   };
-  mediaRecorder.stop();
+  try { mr.stop(); } catch { hideRecOverlay(); }
 }
+
 
 // ================= 通话 =================
 const iceServers = [
@@ -1112,7 +1251,9 @@ function showCallUI(mode) {
   const show = (id, on) => $(id).classList.toggle('hidden', !on);
 
   // 通话中才可缩小为小窗; 呼叫/响铃态一律还原全屏
-  show('callMinBtn', mode === 'talking' || mode === 'reconnecting');
+  const canMini = mode === 'talking' || mode === 'reconnecting';
+  show('callMinBtn', canMini);
+  show('callHeadSpacer', !canMini);
   if (mode === 'ringing' || mode === 'calling') {
     el.classList.remove('mini');
     el.style.removeProperty('--mini-x');
@@ -1408,13 +1549,34 @@ function sendText() {
   if (!text) return;
   send({ type: 'chat', to: peer.id, text });
   input.value = '';
-  input.focus();
+  updateSendBtn();
+  if (!voiceMode) input.focus();
 }
 $('sendBtn').onclick = sendText;
+
+// 输入框有内容时显示「发送」, 否则显示「更多」
+let voiceMode = localStorage.getItem(KEY.voiceMode) === '1';
+function updateSendBtn() {
+  const has = $('textInput').value.trim().length > 0;
+  $('sendBtn').classList.toggle('hidden', voiceMode || !has);
+  $('moreBtn').classList.toggle('hidden', voiceMode || has);
+  $('emojiBtn').classList.toggle('hidden', voiceMode);
+}
+
+function applyVoiceMode(focusInput = false) {
+  $('voiceBar').classList.toggle('hidden', !voiceMode);
+  $('textInput').classList.toggle('hidden', voiceMode);
+  $('voiceToggle').classList.toggle('on', voiceMode);
+  $('voiceToggle').setAttribute('aria-label', voiceMode ? '切换键盘输入' : '切换语音输入');
+  closePanels();
+  updateSendBtn();
+  if (focusInput && !voiceMode) $('textInput').focus();
+}
 
 // typing 提示 2s debounce
 let typingDebounce = null;
 $('textInput').addEventListener('input', () => {
+  updateSendBtn();
   if (!peer) return;
   if (!typingDebounce) send({ type: 'typing', to: peer.id });
   clearTimeout(typingDebounce);
@@ -1459,9 +1621,27 @@ $('textInput').addEventListener('focus', () => {
   list.addEventListener('touchend', () => { tracking = false; }, { passive: true });
 })();
 
-// 图片 / 文件
-$('imgBtn').onclick = () => $('imgPicker').click();
-$('fileBtn').onclick = () => $('filePicker').click();
+// 更多面板: 相册 / 拍照 / 文件
+function closePanels() {
+  $('emojiPanel').classList.add('hidden');
+  $('morePanel').classList.add('hidden');
+}
+function toggleMorePanel() {
+  const p = $('morePanel');
+  const willOpen = p.classList.contains('hidden');
+  closePanels();
+  if (willOpen) p.classList.remove('hidden');
+}
+$('moreBtn').onclick = (e) => { e.stopPropagation(); toggleMorePanel(); };
+$('albumBtn').onclick = () => { closePanels(); $('imgPicker').click(); };
+// 独立带 capture 的 input: iOS / 安卓都会直接拉起相机, 不再依赖系统是否给「拍照」选项
+$('cameraBtn').onclick = () => { closePanels(); $('cameraPicker').click(); };
+$('fileBtn').onclick = () => { closePanels(); $('filePicker').click(); };
+$('voiceToggle').onclick = () => {
+  voiceMode = !voiceMode;
+  localStorage.setItem(KEY.voiceMode, voiceMode ? '1' : '0');
+  applyVoiceMode(true);
+};
 
 async function uploadFile(file) {
   const ext = (file.name.match(/\.[^.]+$/) || ['.bin'])[0];
@@ -1545,6 +1725,10 @@ $('imgPicker').addEventListener('change', (e) => {
   readAndSend(e.target.files[0], 'image');
   e.target.value = '';
 });
+$('cameraPicker').addEventListener('change', (e) => {
+  readAndSend(e.target.files[0], 'image');
+  e.target.value = '';
+});
 $('filePicker').addEventListener('change', (e) => {
   readAndSend(e.target.files[0], 'file');
   e.target.value = '';
@@ -1557,7 +1741,9 @@ const EMOJIS = ['❤️', '😊', '😘', '🥰', '😭', '😮', '🤔', '👏'
   '🍰', '☕', '🎵', '💤', '🙏', '👍', '💪', '👋', '🫶', '🥹'];
 function toggleEmojiPanel() {
   const panel = $('emojiPanel');
-  if (!panel.classList.contains('hidden')) { panel.classList.add('hidden'); return; }
+  const willOpen = panel.classList.contains('hidden');
+  closePanels();
+  if (!willOpen) return;
   if (!panel.dataset.built) {
     panel.dataset.built = '1';
     for (const e of EMOJIS) {
@@ -1567,8 +1753,9 @@ function toggleEmojiPanel() {
       b.textContent = e;
       b.onclick = () => {
         $('textInput').value += e;
-        $('textInput').focus();
+        updateSendBtn();
         panel.classList.add('hidden');
+        $('textInput').focus();
       };
       panel.appendChild(b);
     }
@@ -1577,48 +1764,53 @@ function toggleEmojiPanel() {
 }
 $('emojiBtn').onclick = (e) => { e.stopPropagation(); toggleEmojiPanel(); };
 document.addEventListener('click', (e) => {
-  const panel = $('emojiPanel');
-  if (!panel.classList.contains('hidden') && !panel.contains(e.target)) panel.classList.add('hidden');
+  const ep = $('emojiPanel');
+  const mp = $('morePanel');
+  if (!ep.classList.contains('hidden') && !ep.contains(e.target) && e.target !== $('emojiBtn')) ep.classList.add('hidden');
+  if (!mp.classList.contains('hidden') && !mp.contains(e.target) && e.target !== $('moreBtn')) mp.classList.add('hidden');
 });
 
-// 录音(按住说话)
-const micBtn = $('micBtn');
-let recPointerActive = false;
-function recDown(e) {
-  e.preventDefault();
-  if (recPointerActive) return;
-  recPointerActive = true;
-  startRecording();
-}
-function recUp(e) {
-  e.preventDefault();
-  if (!recPointerActive) return;
-  recPointerActive = false;
-  stopRecording(true);
-}
-function recCancel(e) {
-  e.preventDefault();
-  if (!recPointerActive) return;
-  recPointerActive = false;
-  stopRecording(false);
-}
-micBtn.addEventListener('touchstart', recDown, { passive: false });
-micBtn.addEventListener('touchend', recUp, { passive: false });
-micBtn.addEventListener('touchcancel', recCancel, { passive: false });
-micBtn.addEventListener('mousedown', recDown);
-micBtn.addEventListener('mouseup', recUp);
-micBtn.addEventListener('mouseleave', recCancel);
+// 按住说话: Pointer 事件 + 指针捕获, 上滑超过阈值即进入取消区
+(function setupPressToTalk() {
+  const bar = $('voiceBar');
+  let pid = null;
+  let startY = 0;
 
-$('recordingOverlay').addEventListener('touchmove', (e) => {
-  const r = $('recordingOverlay').getBoundingClientRect();
-  const t = e.touches[0];
-  $('recordingOverlay').classList.toggle('cancel', t.clientY < r.top);
-}, { passive: true });
-$('recordingOverlay').addEventListener('touchend', (e) => {
-  const r = $('recordingOverlay').getBoundingClientRect();
-  const t = e.changedTouches[0];
-  stopRecording(t.clientY >= r.top);
-});
+  const release = (send) => {
+    if (pid === null) return;
+    pid = null;
+    bar.classList.remove('holding', 'cancel');
+    bar.textContent = '按住 说话';
+    stopRecording(send);
+  };
+
+  bar.addEventListener('pointerdown', (e) => {
+    if (pid !== null) return;
+    e.preventDefault();
+    pid = e.pointerId;
+    startY = e.clientY;
+    try { bar.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+    bar.classList.add('holding');
+    bar.textContent = '松开 发送';
+    startRecording();
+  });
+
+  bar.addEventListener('pointermove', (e) => {
+    if (e.pointerId !== pid) return;
+    setRecCancel(startY - e.clientY > 70);
+  });
+
+  bar.addEventListener('pointerup', (e) => { if (e.pointerId === pid) release(!recCancel); });
+  bar.addEventListener('pointercancel', (e) => { if (e.pointerId === pid) release(false); });
+  bar.addEventListener('lostpointercapture', () => { if (pid !== null) release(false); });
+  bar.addEventListener('contextmenu', (e) => e.preventDefault());
+
+  // 兜底: 指针捕获失败或事件被系统吞掉时, 仍然要能结束录音, 否则会一直录到 60 秒
+  window.addEventListener('pointerup', (e) => { if (pid !== null && e.pointerId === pid) release(!recCancel); }, true);
+  window.addEventListener('pointercancel', (e) => { if (pid !== null && e.pointerId === pid) release(false); }, true);
+  window.addEventListener('blur', () => { if (pid !== null) release(false); });
+  document.addEventListener('visibilitychange', () => { if (pid !== null && document.visibilityState !== 'visible') release(false); });
+})();
 
 // 通话按钮
 $('callBtn').onclick = () => {
@@ -1637,13 +1829,14 @@ $('callMinBtn').onclick = minimizeCall;
 $('miniRestore').onclick = (e) => { e.stopPropagation(); restoreCall(); };
 $('miniHangup').onclick = (e) => { e.stopPropagation(); endCall(); };
 
-// ================= 通话降噪开关 =================
+// ================= 通话降噪开关(通话界面左上角) =================
 function updateNoiseUI() {
-  const sw = $('noiseToggle');
-  if (sw) {
-    sw.classList.toggle('on', noiseOn);
-    sw.setAttribute('aria-pressed', noiseOn ? 'true' : 'false');
-  }
+  const b = $('callNoiseBtn');
+  if (!b) return;
+  b.classList.toggle('on', noiseOn);
+  b.setAttribute('aria-pressed', noiseOn ? 'true' : 'false');
+  const label = $('callNoiseLabel');
+  if (label) label.textContent = noiseOn ? '降噪 开' : '降噪 关';
 }
 
 async function applyNoiseToLiveTrack() {
@@ -1660,8 +1853,9 @@ function toggleNoise() {
   localStorage.setItem(KEY.noise, noiseOn ? '1' : '0');
   updateNoiseUI();
   applyNoiseToLiveTrack();
-  toast(noiseOn ? '已开启通话降噪' : '已关闭通话降噪（可能听到更多环境声）');
+  toast(noiseOn ? '降噪已开启' : '降噪已关闭，环境声会更明显');
 }
+$('callNoiseBtn').onclick = toggleNoise;
 
 // ================= 后台推送 (Web Push) =================
 function urlB64ToUint8Array(base64) {
@@ -1788,11 +1982,16 @@ function updatePushUI() {
     btn.classList.toggle('disabled', !usable);
   }
   if (sub) {
+    const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent)
+      || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+    const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
     sub.textContent = on
       ? '已开启：页面关闭或退到后台也能收到提醒'
       : (usable
-        ? '关闭页面后仍可收到消息与来电（需允许浏览器通知）'
-        : '当前浏览器不支持后台推送（需通过 HTTPS 访问）');
+        ? '关闭页面后仍可收到消息与来电'
+        : (isIOS && !standalone
+          ? 'iPhone 需要先「添加到主屏幕」，再从图标打开才能开推送'
+          : '当前环境不支持后台推送（需用 https 地址打开）'));
   }
 }
 
@@ -1818,11 +2017,12 @@ $('addInput').addEventListener('input', (e) => {
 $('meBtn').onclick = () => $('settingsOverlay').classList.remove('hidden');
 $('settingsBtn').onclick = () => $('settingsOverlay').classList.remove('hidden');
 $('settingsClose').onclick = () => $('settingsOverlay').classList.add('hidden');
+$('settingsOverlay').addEventListener('click', (e) => {
+  if (e.target === $('settingsOverlay')) $('settingsOverlay').classList.add('hidden');
+});
 $('pickAvatarBtn').onclick = () => $('avatarPicker').click();
 $('pickBgBtn').onclick = () => $('bgPicker').click();
-$('notifyBtn').onclick = () => { $('settingsOverlay').classList.remove('hidden'); };
 $('notifyToggle').onclick = toggleNotify;
-$('noiseToggle').onclick = toggleNoise;
 $('pushBtn').onclick = togglePush;
 $('copyIdBtn').onclick = async () => {
   if (!me) return;
@@ -1831,6 +2031,40 @@ $('copyIdBtn').onclick = async () => {
     toast('ID 已复制');
   } catch {
     toast(`我的 ID：${me.id}`);
+  }
+};
+
+// ---------- 访问地址 / 安全上下文 ----------
+let canonicalUrl = '';
+async function loadSiteInfo() {
+  try {
+    const j = await fetch('/api/info', { cache: 'no-store' }).then((r) => r.json());
+    canonicalUrl = j.canonical || '';
+  } catch { canonicalUrl = ''; }
+  applySiteUI();
+}
+
+function applySiteUI() {
+  const secure = window.isSecureContext;
+  const bar = $('secureBar');
+  // 只有「非加密访问」才提示; 加密站点上不打扰
+  bar.classList.toggle('hidden', secure || !canonicalUrl);
+  const show = canonicalUrl && canonicalUrl !== location.origin + '/';
+  $('siteRow').classList.toggle('hidden', !canonicalUrl);
+  $('siteSub').textContent = canonicalUrl ? canonicalUrl.replace(/^https?:\/\//, '') : location.host;
+  $('siteCopyBtn').classList.toggle('hidden', !show);
+  if (!secure) {
+    $('notifySub').textContent = '当前不是加密连接，系统通知不可用';
+  }
+}
+$('secureGo').onclick = () => { if (canonicalUrl) location.replace(canonicalUrl); };
+$('siteCopyBtn').onclick = async () => {
+  const url = canonicalUrl || location.href;
+  try {
+    await navigator.clipboard.writeText(url);
+    toast('地址已复制');
+  } catch {
+    toast(url);
   }
 };
 
@@ -1856,170 +2090,314 @@ $('avatarPicker').addEventListener('change', async (e) => {
 });
 
 // ---------- 头像裁剪器 ----------
-function openCropper(file) {
+function loadImage(url) {
+  return new Promise((resolve, reject) => {
+    const im = new Image();
+    im.onload = () => resolve(im);
+    im.onerror = () => reject(new Error('load failed'));
+    im.src = url;
+  });
+}
+
+const clampNum = (v, lo, hi) => Math.min(Math.max(v, lo), hi);
+
+// 肤色判别(YCbCr 区间), 兼容多数肤色
+function skinScore(r, g, b) {
+  if (r < 70 || r < g || r < b) return 0;
+  const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+  const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+  return cb >= 77 && cb <= 127 && cr >= 133 && cr <= 173 ? 1 : 0;
+}
+
+function clampSquare(cx, cy, side, w, h) {
+  const s = Math.max(32, Math.min(side, Math.min(w, h)));
+  return { x: clampNum(cx - s / 2, 0, w - s), y: clampNum(cy - s / 2, 0, h - s), side: s };
+}
+
+/**
+ * 自动找出适合做头像的方形区域。
+ * 1) 浏览器带 FaceDetector 就直接用人脸;
+ * 2) 否则把图缩到 ~96px, 逐像素算「细节 + 肤色 + 中心偏置」的显著度,
+ *    再用积分图扫不同边长的方形窗口, 取平均显著度最高的那个。
+ */
+async function detectFocus(source, sw, sh) {
+  try {
+    if (typeof window.FaceDetector === 'function') {
+      const fd = new window.FaceDetector({ fastMode: true, maxDetectedFaces: 6 });
+      const faces = await fd.detect(source);
+      if (faces && faces.length) {
+        const box = faces
+          .map((f) => f.boundingBox)
+          .sort((a, b) => b.width * b.height - a.width * a.height)[0];
+        const side = Math.max(box.width, box.height) * 1.55;
+        return clampSquare(box.x + box.width / 2, box.y + box.height * 0.46, side, sw, sh);
+      }
+    }
+  } catch { /* 不支持就走显著性 */ }
+
+  const scale = 96 / Math.max(sw, sh);
+  const W = Math.max(8, Math.round(sw * scale));
+  const H = Math.max(8, Math.round(sh * scale));
+  const c = document.createElement('canvas');
+  c.width = W;
+  c.height = H;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.drawImage(source, 0, 0, W, H);
+  const d = ctx.getImageData(0, 0, W, H).data;
+
+  const lum = new Float32Array(W * H);
+  for (let i = 0; i < W * H; i++) lum[i] = 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+
+  // 积分图: ii[(y+1)*(W+1)+(x+1)] = 左上角到 (x,y) 的显著度之和
+  const sal = new Float32Array(W * H);
+  const ii = new Float64Array((W + 1) * (H + 1));
+  for (let y = 0; y < H; y++) {
+    let row = 0;
+    for (let x = 0; x < W; x++) {
+      const i = y * W + x;
+      const xm = Math.max(0, x - 1);
+      const xp = Math.min(W - 1, x + 1);
+      const ym = Math.max(0, y - 1);
+      const yp = Math.min(H - 1, y + 1);
+      const gx = lum[y * W + xp] - lum[y * W + xm];
+      const gy = lum[yp * W + x] - lum[ym * W + x];
+      const detail = Math.sqrt(gx * gx + gy * gy) / 255;
+      const skin = skinScore(d[i * 4], d[i * 4 + 1], d[i * 4 + 2]);
+      const nx = (x + 0.5) / W - 0.5;
+      const ny = (y + 0.5) / H - 0.45; // 人像的脸通常略偏上
+      const center = Math.exp(-(nx * nx + ny * ny) / 0.1);
+      const v = detail * 0.85 + skin * 1.25 + center * 0.16;
+      sal[i] = v;
+      row += v;
+      ii[(y + 1) * (W + 1) + (x + 1)] = ii[y * (W + 1) + (x + 1)] + row;
+    }
+  }
+
+  const minSide = Math.min(W, H);
+  let best = { score: -1, x: 0, y: 0, s: minSide };
+  for (const frac of [0.5, 0.58, 0.66, 0.76, 0.86, 1]) {
+    const s = Math.max(6, Math.round(minSide * frac));
+    for (let y = 0; y + s <= H; y += 2) {
+      for (let x = 0; x + s <= W; x += 2) {
+        const sum = ii[(y + s) * (W + 1) + (x + s)] - ii[y * (W + 1) + (x + s)]
+          - ii[(y + s) * (W + 1) + x] + ii[y * (W + 1) + x];
+        const score = sum / (s * s);
+        if (score > best.score) best = { score, x, y, s };
+      }
+    }
+  }
+
+  // 窗口内再按显著度求一次质心, 把窗口挪过去, 修正偏置带来的上下偏移
+  let wsum = 0;
+  let wx = 0;
+  let wy = 0;
+  for (let y = best.y; y < best.y + best.s; y++) {
+    for (let x = best.x; x < best.x + best.s; x++) {
+      const v = sal[y * W + x];
+      wsum += v;
+      wx += v * (x + 0.5);
+      wy += v * (y + 0.5);
+    }
+  }
+  if (wsum > 0) {
+    best.x = clampNum(Math.round(wx / wsum - best.s / 2), 0, W - best.s);
+    best.y = clampNum(Math.round(wy / wsum - best.s / 2), 0, H - best.s);
+  }
+
+  return clampSquare((best.x + best.s / 2) / scale, (best.y + best.s / 2) / scale, best.s / scale, sw, sh);
+}
+
+async function openCropper(file) {
+  // 先在幕后解码并限制尺寸: 打开裁剪器时尺寸已经就绪, 不会出现「先小后大」的跳变
+  let work = null;
+  let w = 0;
+  let h = 0;
+  let src = '';
+  try {
+    const raw = URL.createObjectURL(file);
+    try {
+      const im = await loadImage(raw);
+      const max = 1600;
+      w = im.naturalWidth;
+      h = im.naturalHeight;
+      if (w > max || h > max) {
+        const r = max / Math.max(w, h);
+        w = Math.round(w * r);
+        h = Math.round(h * r);
+      }
+      work = document.createElement('canvas');
+      work.width = w;
+      work.height = h;
+      work.getContext('2d').drawImage(im, 0, 0, w, h);
+      const blob = await new Promise((res) => work.toBlob(res, 'image/jpeg', 0.92));
+      if (!blob) throw new Error('decode failed');
+      src = URL.createObjectURL(blob);
+    } finally {
+      URL.revokeObjectURL(raw);
+    }
+  } catch {
+    toast('图片读取失败，请换一张');
+    return false;
+  }
+
+  // 自动选区在进界面之前就算好
+  const focus = await detectFocus(work, w, h);
+
   return new Promise((resolve) => {
-    const objUrl = URL.createObjectURL(file);
     const stage = $('cropStage');
     const img = $('cropImg');
     const box = $('cropBox');
+    const handle = $('cropHandle');
     const overlay = $('cropOverlay');
-    let state = { x: 0, y: 0, side: 0, imgW: 0, imgH: 0, dispW: 0, dispH: 0 };
+    let done = false;
     let drag = null;
-    let resolveFn = null;
+    // 状态统一用「原图像素」记录, 显示时再乘缩放
+    const state = { x: 0, y: 0, side: Math.min(w, h), dispW: 1, dispH: 1 };
+
+    const k = () => state.dispW / w;
+    const applyBox = () => {
+      const offX = (stage.clientWidth - state.dispW) / 2;
+      const offY = (stage.clientHeight - state.dispH) / 2;
+      const r = k();
+      box.style.left = `${offX + state.x * r}px`;
+      box.style.top = `${offY + state.y * r}px`;
+      box.style.width = `${state.side * r}px`;
+      box.style.height = `${state.side * r}px`;
+    };
 
     const fit = () => {
-      const sr = stage.clientWidth / stage.clientHeight;
-      const ir = img.naturalWidth / img.naturalHeight;
-      let dispW, dispH;
-      const useCover = ir > 2 || ir < 0.5;
-      if (useCover) {
-        if (ir > 1) { dispH = stage.clientHeight; dispW = dispH * ir; }
-        else { dispW = stage.clientWidth; dispH = dispW / ir; }
-      } else if (ir > sr) { dispW = stage.clientWidth; dispH = dispW / ir; }
-      else { dispH = stage.clientHeight; dispW = dispH * ir; }
-      state = { ...state, imgW: img.naturalWidth, imgH: img.naturalHeight, dispW, dispH, cover: useCover };
-      img.style.width = dispW + 'px';
-      img.style.height = dispH + 'px';
-      img.style.left = (stage.clientWidth - dispW) / 2 + 'px';
-      img.style.top = (stage.clientHeight - dispH) / 2 + 'px';
-      const side = Math.max(48, Math.min(dispW, dispH) - 4);
-      state.side = side;
-      state.x = (dispW - side) / 2;
-      state.y = (dispH - side) / 2;
-      applyBox();
+      const sw2 = stage.clientWidth || 300;
+      const sh2 = stage.clientHeight || 300;
+      const ir = w / h;
+      const sr = sw2 / sh2;
+      const extreme = ir > 2.2 || ir < 0.45; // 特别细长的图铺满裁剪台, 否则留白太多
+      let dispW;
+      let dispH;
+      if (extreme) {
+        if (ir > 1) { dispH = sh2; dispW = dispH * ir; } else { dispW = sw2; dispH = dispW / ir; }
+      } else if (ir > sr) { dispW = sw2; dispH = dispW / ir; } else { dispH = sh2; dispW = dispH * ir; }
+      state.dispW = dispW;
+      state.dispH = dispH;
+      img.style.width = `${dispW}px`;
+      img.style.height = `${dispH}px`;
+      img.style.left = `${(sw2 - dispW) / 2}px`;
+      img.style.top = `${(sh2 - dispH) / 2}px`;
     };
 
-    const applyBox = () => {
-      const left = (stage.clientWidth - state.dispW) / 2 + state.x;
-      const top = (stage.clientHeight - state.dispH) / 2 + state.y;
-      box.style.left = left + 'px';
-      box.style.top = top + 'px';
-      box.style.width = state.side + 'px';
-      box.style.height = state.side + 'px';
-    };
-
-    const cropRect = () => {
-      const scale = state.imgW / state.dispW;
-      return {
-        sx: Math.max(0, state.x * scale),
-        sy: Math.max(0, state.y * scale),
-        s: Math.min(state.side * scale, state.imgW - Math.max(0, state.x * scale), state.imgH - Math.max(0, state.y * scale)),
+    // 从「整图居中」平滑过渡到自动选区, 不做突兀的跳变
+    const animateTo = (target) => {
+      const from = { x: (w - state.side) / 2, y: (h - state.side) / 2, side: state.side };
+      const t0 = performance.now();
+      const dur = 280;
+      const step = (now) => {
+        if (done) return;
+        const p = Math.min(1, (now - t0) / dur);
+        const e = 1 - Math.pow(1 - p, 3);
+        state.x = from.x + (target.x - from.x) * e;
+        state.y = from.y + (target.y - from.y) * e;
+        state.side = from.side + (target.side - from.side) * e;
+        applyBox();
+        if (p < 1) requestAnimationFrame(step);
       };
+      requestAnimationFrame(step);
     };
 
-    const onMove = (cx, cy) => {
-      if (!drag) return;
-      const dx = cx - drag.startX, dy = cy - drag.startY;
+    const onDown = (e) => {
+      if (done) return;
+      e.preventDefault();
+      e.stopPropagation();
+      drag = {
+        id: e.pointerId,
+        mode: e.target === handle ? 'grip' : 'move',
+        sx: e.clientX,
+        sy: e.clientY,
+        ox: state.x,
+        oy: state.y,
+        os: state.side,
+      };
+      try { box.setPointerCapture(e.pointerId); } catch { /* 忽略 */ }
+    };
+
+    const onMove = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      const r = k();
+      const dx = (e.clientX - drag.sx) / r;
+      const dy = (e.clientY - drag.sy) / r;
       if (drag.mode === 'move') {
-        state.x = Math.min(Math.max(drag.orig.x + dx, 0), state.dispW - state.side);
-        state.y = Math.min(Math.max(drag.orig.y + dy, 0), state.dispH - state.side);
+        state.x = clampNum(drag.ox + dx, 0, w - state.side);
+        state.y = clampNum(drag.oy + dy, 0, h - state.side);
       } else {
-        state.side = Math.min(
-          Math.max(drag.orig.side + Math.max(dx, dy), 48),
-          Math.min(state.dispW - drag.orig.x, state.dispH - drag.orig.y),
-        );
+        const max = Math.min(w - state.x, h - state.y);
+        state.side = clampNum(drag.os + Math.max(dx, dy), Math.min(w, h) * 0.25, max);
       }
       applyBox();
     };
 
-    const onUp = () => { drag = null; };
-
-    const bind = (el, onDown) => {
-      el.addEventListener('touchstart', onDownTouch, { passive: false });
-      el.addEventListener('mousedown', onDownMouse);
-      function onDownTouch(e) { e.preventDefault(); const t = e.touches[0]; onDown(t.clientX, t.clientY); }
-      function onDownMouse(e) { e.preventDefault(); onDown(e.clientX, e.clientY); }
-      return [el, onDownTouch, onDownMouse];
-    };
-    function onTouchMove(e) {
-      if (!drag) return;
-      e.preventDefault();
-      const t = e.touches[0];
-      onMove(t.clientX, t.clientY);
-    }
-    function onMouseMove(e) { if (drag) onMove(e.clientX, e.clientY); }
-    const bound = [];
-    bound.push(bind(box, (cx, cy) => {
-      if (cx > box.offsetLeft + box.offsetWidth - 24 && cy > box.offsetTop + box.offsetHeight - 24) {
-        drag = { mode: 'grip', startX: cx, startY: cy, orig: { ...state } };
-      } else {
-        drag = { mode: 'move', startX: cx, startY: cy, orig: { ...state } };
-      }
-    }));
-    document.addEventListener('touchmove', onTouchMove, { passive: false });
-    document.addEventListener('touchend', onUp);
-    document.addEventListener('mousemove', onMouseMove);
-    document.addEventListener('mouseup', onUp);
-
-    const cleanup = () => {
-      URL.revokeObjectURL(objUrl);
-      overlay.classList.add('hidden');
-      for (const [el, t, m] of bound) {
-        el.removeEventListener('touchstart', t);
-        el.removeEventListener('mousedown', m);
-      }
-      document.removeEventListener('touchmove', onTouchMove);
-      document.removeEventListener('touchend', onUp);
-      document.removeEventListener('mousemove', onMouseMove);
-      document.removeEventListener('mouseup', onUp);
+    const onUp = (e) => {
+      if (!drag || e.pointerId !== drag.id) return;
+      try { box.releasePointerCapture(drag.id); } catch { /* 忽略 */ }
       drag = null;
     };
 
-    overlay.classList.remove('hidden');
-    resolveFn = resolve;
-    const confirmBtn = $('cropConfirm');
-    confirmBtn.disabled = true;
-    let downgraded = false;
-    img.onload = () => {
-      if (!downgraded && (img.naturalWidth > 2000 || img.naturalHeight > 2000)) {
-        downgraded = true;
-        const scale = 2000 / Math.max(img.naturalWidth, img.naturalHeight);
-        const c = document.createElement('canvas');
-        c.width = Math.round(img.naturalWidth * scale);
-        c.height = Math.round(img.naturalHeight * scale);
-        try {
-          c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-        } catch {
-          toast('图片过大，处理失败');
-          cleanup();
-          resolveFn(false);
-          return;
-        }
-        c.toBlob((blob) => {
-          if (!blob) { toast('图片处理失败'); cleanup(); resolveFn(false); return; }
-          img.src = URL.createObjectURL(blob);
-        }, 'image/jpeg', 0.9);
-        return;
-      }
-      fit();
-      confirmBtn.disabled = false;
+    const cleanup = () => {
+      done = true;
+      box.removeEventListener('pointerdown', onDown);
+      box.removeEventListener('pointermove', onMove);
+      box.removeEventListener('pointerup', onUp);
+      box.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('resize', onResize);
+      if (src) URL.revokeObjectURL(src);
+      overlay.classList.add('hidden');
+      overlay.classList.remove('preparing');
+      $('cropConfirm').disabled = false;
     };
-    img.onerror = () => {
-      toast('图片加载失败，请换一张');
-      cleanup();
-      resolveFn(false);
-    };
-    img.src = objUrl;
 
-    $('cropCancel').onclick = () => { cleanup(); resolveFn(false); };
+    const onResize = () => { if (!done) { fit(); applyBox(); } };
+
+    box.addEventListener('pointerdown', onDown);
+    box.addEventListener('pointermove', onMove);
+    box.addEventListener('pointerup', onUp);
+    box.addEventListener('pointercancel', onUp);
+    window.addEventListener('resize', onResize);
+
+    overlay.classList.add('preparing');
+    overlay.classList.remove('hidden');
+    $('cropConfirm').disabled = true;
+
+    img.onload = () => {
+      fit();
+      state.side = Math.min(w, h);
+      state.x = (w - state.side) / 2;
+      state.y = (h - state.side) / 2;
+      applyBox();
+      overlay.classList.remove('preparing');
+      $('cropConfirm').disabled = false;
+      animateTo(focus);
+    };
+    img.onerror = () => { cleanup(); resolve(false); toast('图片加载失败，请换一张'); };
+    img.src = src;
+
+    $('cropCancel').onclick = () => { cleanup(); resolve(false); };
     $('cropConfirm').onclick = () => {
-      const { sx, sy, s } = cropRect();
-      if (s < 8) return toast('选区太小');
+      const s = Math.max(32, Math.round(state.side));
+      const sx = Math.round(clampNum(state.x, 0, w - s));
+      const sy = Math.round(clampNum(state.y, 0, h - s));
       let canvas;
       try {
         canvas = document.createElement('canvas');
-        canvas.width = s; canvas.height = s;
-        canvas.getContext('2d').drawImage(img, sx, sy, s, s, 0, 0, s, s);
+        canvas.width = s;
+        canvas.height = s;
+        canvas.getContext('2d').drawImage(work, sx, sy, s, s, 0, 0, s, s);
       } catch {
         cleanup();
-        resolveFn(false);
+        resolve(false);
         return toast('图片处理失败');
       }
+      $('cropConfirm').disabled = true;
       canvas.toBlob((blob) => {
-        if (!blob) { cleanup(); resolveFn(false); return toast('裁剪失败'); }
         cleanup();
-        resolveFn(new File([blob], 'avatar.jpg', { type: 'image/jpeg' }));
-      }, 'image/jpeg', 0.9);
+        resolve(blob ? new File([blob], 'avatar.jpg', { type: 'image/jpeg' }) : false);
+      }, 'image/jpeg', 0.92);
     };
   });
 }
@@ -2161,6 +2539,9 @@ $('nameInput').value = localStorage.getItem(KEY.name) || '';
 updateNotifyUI();
 updateNoiseUI();
 updatePushUI();
+applyVoiceMode();
+syncLayout();
+loadSiteInfo();
 
 // 推送注册尽早做: 让系统通知的点击事件能第一时间被接管
 if (window.isSecureContext && 'serviceWorker' in navigator) ensureSW();
