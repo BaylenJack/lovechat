@@ -2049,10 +2049,8 @@ function applySiteUI() {
   const bar = $('secureBar');
   // 只有「非加密访问」才提示; 加密站点上不打扰
   bar.classList.toggle('hidden', secure || !canonicalUrl);
-  const show = canonicalUrl && canonicalUrl !== location.origin + '/';
   $('siteRow').classList.toggle('hidden', !canonicalUrl);
   $('siteSub').textContent = canonicalUrl ? canonicalUrl.replace(/^https?:\/\//, '') : location.host;
-  $('siteCopyBtn').classList.toggle('hidden', !show);
   if (!secure) {
     $('notifySub').textContent = '当前不是加密连接，系统通知不可用';
   }
