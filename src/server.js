@@ -17,7 +17,7 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, '..', 'public');
 const PORT = process.env.PORT || 8100;
 const DATA_FILE = process.env.DATA_FILE || path.join(__dirname, '..', 'data', 'messages.json');
-const FILES_DIR = path.join(__dirname, '..', 'data', 'files');
+const FILES_DIR = process.env.FILES_DIR || path.join(__dirname, '..', 'data', 'files');
 const MAX_MSG = 5 * 1024 * 1024; // 单条消息 5MB 上限
 const MAX_UPLOAD = 10 * 1024 * 1024; // 上传上限 10MB
 const MAX_CONV_HISTORY = 300; // 每个会话保留最近 300 条
@@ -93,20 +93,118 @@ const MIME = {
   '.css': 'text/css; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
-  '.webm': 'audio/webm',
-  '.mp3': 'audio/mpeg',
-  '.wav': 'audio/wav',
-  '.ogg': 'audio/ogg',
+  '.json': 'application/json',
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
   '.gif': 'image/gif',
   '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.heic': 'image/heic',
   '.pdf': 'application/pdf',
   '.txt': 'text/plain; charset=utf-8',
-  '.json': 'application/json',
   '.zip': 'application/zip',
+  // 音频: 浏览器录音产物的扩展名常常与真实容器不一致(iOS 录出来是 audio/mp4),
+  // 所以这些扩展名的最终类型一律以文件头嗅探为准
+  '.webm': 'audio/webm',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.aac': 'audio/aac',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.opus': 'audio/ogg',
+  '.amr': 'audio/amr',
+  '.mp4': 'video/mp4',
+  '.mov': 'video/quicktime',
 };
+const AUDIO_EXT = new Set(['.webm', '.mp3', '.m4a', '.aac', '.wav', '.ogg', '.opus', '.amr']);
+
+/**
+ * 按文件头判断真实类型。
+ * 语音播放不出来的最常见原因就是「容器和声明的类型对不上」:
+ * iOS 录的是 MP4 容器却可能带着 .webm 扩展名, 或者服务端直接回了 octet-stream。
+ */
+function sniffMime(head) {
+  if (!head || head.length < 12) return '';
+  const ascii = (s, e) => head.slice(s, e).toString('latin1');
+  if (head[0] === 0x1a && head[1] === 0x45 && head[2] === 0xdf && head[3] === 0xa3) return 'audio/webm'; // EBML
+  if (ascii(0, 4) === 'OggS') return 'audio/ogg';
+  if (ascii(0, 4) === 'RIFF' && ascii(8, 12) === 'WAVE') return 'audio/wav';
+  if (ascii(0, 3) === 'ID3') return 'audio/mpeg';
+  if (head[0] === 0xff) {
+    if ((head[1] & 0xf6) === 0xf0) return 'audio/aac'; // ADTS
+    if ((head[1] & 0xe0) === 0xe0) return 'audio/mpeg';
+  }
+  if (ascii(4, 8) === 'ftyp') return 'audio/mp4';
+  if (ascii(0, 5) === '#!AMR') return 'audio/amr';
+  return '';
+}
+
+function contentTypeOf(id, head) {
+  const ext = path.extname(id).toLowerCase();
+  const sniffed = sniffMime(head);
+  if (sniffed && (!MIME[ext] || AUDIO_EXT.has(ext))) return sniffed;
+  return MIME[ext] || sniffed || 'application/octet-stream';
+}
+
+function readHead(file, len = 4096) {
+  try {
+    const fd = fs.openSync(file, 'r');
+    try {
+      const buf = Buffer.alloc(len);
+      const n = fs.readSync(fd, buf, 0, len, 0);
+      return buf.slice(0, n);
+    } finally { fs.closeSync(fd); }
+  } catch { return Buffer.alloc(0); }
+}
+
+/**
+ * 发送上传的文件。
+ * 必须支持 Range: iOS Safari 的媒体播放器先发 `Range: bytes=0-1` 探测,
+ * 服务端若只回 200 整包, 语音/视频在 iPhone 上会「点了没声音」。
+ */
+function serveUploadedFile(req, res, id) {
+  const file = path.join(FILES_DIR, id);
+  if (!file.startsWith(FILES_DIR + path.sep) || !fs.existsSync(file)) {
+    res.writeHead(404); return res.end('not found');
+  }
+  let size = 0;
+  try {
+    const st = fs.statSync(file);
+    if (!st.isFile()) throw new Error('not a file');
+    size = st.size;
+  } catch { res.writeHead(404); return res.end('not found'); }
+
+  const headers = {
+    'Content-Type': contentTypeOf(id, readHead(file)),
+    'Accept-Ranges': 'bytes',
+    'Cache-Control': 'max-age=86400',
+    'Content-Disposition': 'inline',
+  };
+
+  let start = 0;
+  let end = Math.max(0, size - 1);
+  let status = 200;
+  const m = /^bytes=(\d*)-(\d*)$/.exec(String(req.headers.range || '').trim());
+  if (m && (m[1] || m[2])) {
+    if (m[1]) {
+      start = parseInt(m[1], 10);
+      if (m[2]) end = Math.min(parseInt(m[2], 10), size - 1);
+    } else {
+      start = Math.max(0, size - parseInt(m[2], 10)); // 后缀范围: 最后 N 字节
+    }
+    if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= size) {
+      res.writeHead(416, { 'Content-Range': `bytes */${size}` });
+      return res.end();
+    }
+    status = 206;
+    headers['Content-Range'] = `bytes ${start}-${end}/${size}`;
+  }
+  headers['Content-Length'] = String(end - start + 1);
+  res.writeHead(status, headers);
+  if (req.method === 'HEAD' || size === 0) return res.end();
+  fs.createReadStream(file, { start, end }).pipe(res);
+}
 
 const server = http.createServer();
 
@@ -146,9 +244,11 @@ server.on('request', (req, res) => {
     req.on('end', () => {
       if (tooBig) { res.writeHead(413); return res.end('too large'); }
       const ext = (req.headers['x-file-ext'] || '').slice(0, 10).replace(/[^\w.]/g, '');
-      const id = saveFile(Buffer.concat(chunks), ext);
+      const buf = Buffer.concat(chunks);
+      const id = saveFile(buf, ext);
       res.writeHead(200, { 'Content-Type': 'application/json' });
-      res.end(JSON.stringify({ url: '/api/file/' + id }));
+      // 把嗅探出的真实类型一并回给前端, 语音气泡可以按真实类型播放
+      res.end(JSON.stringify({ url: '/api/file/' + id, mime: sniffMime(buf.slice(0, 4096)) }));
     });
     req.on('error', () => { try { res.writeHead(400); res.end(); } catch {} });
     return;
@@ -170,18 +270,9 @@ server.on('request', (req, res) => {
       .catch(() => { res.writeHead(500); res.end('error'); });
     return;
   }
-  if (req.method === 'GET' && req.url.startsWith('/api/file/')) {
-    const id = req.url.slice('/api/file/'.length).replace(/[^\w.-]/g, '');
-    const file = path.join(FILES_DIR, id);
-    if (!file.startsWith(FILES_DIR) || !fs.existsSync(file)) {
-      res.writeHead(404); return res.end('not found');
-    }
-    res.writeHead(200, {
-      'Content-Type': MIME[path.extname(id).toLowerCase()] || 'application/octet-stream',
-      'Cache-Control': 'max-age=86400',
-    });
-    fs.createReadStream(file).pipe(res);
-    return;
+  if ((req.method === 'GET' || req.method === 'HEAD') && req.url.startsWith('/api/file/')) {
+    const id = decodeURIComponent(req.url.slice('/api/file/'.length)).replace(/[^\w.-]/g, '');
+    return serveUploadedFile(req, res, id);
   }
   // 继续默认处理
   try {
@@ -326,13 +417,35 @@ const convKey = (a, b) => (a < b ? `${a}_${b}` : `${b}_${a}`);
 function convOf(a, b, create = false) {
   const k = convKey(a, b);
   let c = store.convs[k];
-  if (!c && create) c = store.convs[k] = { messages: [], moments: [] };
-  if (c) { c.messages = c.messages || []; c.moments = c.moments || []; }
+  if (!c && create) c = store.convs[k] = { messages: [], moments: [], read: {} };
+  if (c) {
+    c.messages = c.messages || [];
+    c.moments = c.moments || [];
+    c.read = c.read || {}; // userId -> 该用户「读到哪一刻」的时间戳(已读回执)
+  }
   return c;
 }
 
 const profileOf = (u) => ({ id: u.id, name: u.name, avatar: u.avatar || '' });
 const isFriend = (u, id) => Array.isArray(u.friends) && u.friends.includes(id);
+
+// 记录"我已读到这一刻", 并把回执推给对方(对方界面上的消息会从「未读」变「已读」)
+function markRead(userId, peerId) {
+  const c = convOf(userId, peerId, true);
+  const at = Date.now();
+  c.read[userId] = at;
+  markDirty();
+  deliver(peerId, 'readReceipt', { peerId: userId, at });
+  return at;
+}
+
+// 记录最近一次在线时间: 好友列表上显示「x 分钟前在线」
+function touchLastSeen(userId, persist = true) {
+  const u = store.users[userId];
+  if (!u) return;
+  u.lastSeen = Date.now();
+  if (persist) markDirty();
+}
 
 function lastMessage(a, b) {
   const c = store.convs[convKey(a, b)];
@@ -356,6 +469,7 @@ function socialPayload(userId) {
     .map((f) => ({
       ...profileOf(f),
       online: isOnline(f.id),
+      lastSeen: f.lastSeen || 0,
       unread: (u.unread || {})[f.id] || 0,
       last: lastMessage(u.id, f.id),
     }))
@@ -398,17 +512,14 @@ wss.on('connection', (ws) => {
   ws.on('close', () => {
     const info = sockets.get(ws) || {};
     sockets.delete(ws);
-    if (info.userId) {
-      const set = userSockets.get(info.userId);
-      if (set) {
-        set.delete(ws);
-        if (set.size === 0) {
-          userSockets.delete(info.userId);
-          const u = store.users[info.userId];
-          if (u) { u.lastSeen = Date.now(); markDirty(); }
-          pushSocialToFriends(info.userId); // 下线广播
-        }
-      }
+    if (!info.userId) return;
+    const set = userSockets.get(info.userId);
+    if (!set) return;
+    set.delete(ws);
+    if (set.size === 0) {
+      userSockets.delete(info.userId);
+      touchLastSeen(info.userId); // 下线时间, 好友界面显示「x 分钟前在线」
+      pushSocialToFriends(info.userId); // 下线广播
     }
   });
 
@@ -444,10 +555,16 @@ function doHello(ws, msg) {
   }
 
   const info = sockets.get(ws);
+  // 同一条连接重复握手(前端重连逻辑异常时会出现): 先从旧身份里摘掉, 避免残留在线状态
+  if (info.userId && info.userId !== userId) {
+    const old = userSockets.get(info.userId);
+    if (old) { old.delete(ws); if (!old.size) userSockets.delete(info.userId); }
+  }
   info.userId = userId;
   info.visible = true; // 握手即视为前台
   if (!userSockets.has(userId)) userSockets.set(userId, new Set());
   userSockets.get(userId).add(ws);
+  touchLastSeen(userId);
 
   send(ws, 'welcome', {
     me: profileOf(u),
@@ -509,7 +626,7 @@ function handle(ws, msg) {
           peerId: me.id,
           tag: `lc-friend-${me.id}`,
           ttl: 86400,
-        });
+        }).catch(() => {});
       }
       break;
     }
@@ -559,12 +676,15 @@ function handle(ws, msg) {
       const peerId = msg.peerId;
       if (!validId(peerId) || !isFriend(me, peerId)) return send(ws, 'error', { error: '对方还不是你的好友' });
       const c = convOf(me.id, peerId, true);
-      const peer = store.users[peerId];
+      const peerUser = store.users[peerId];
       if (me.unread) me.unread[peerId] = 0;
-      markDirty();
+      const peerReadAt = c.read[peerId] || 0;
+      markRead(me.id, peerId); // 打开即已读, 对方会收到回执
       send(ws, 'chatOpened', {
-        peer: profileOf(peer),
+        peer: profileOf(peerUser),
         online: isOnline(peerId),
+        lastSeen: peerUser.lastSeen || 0,
+        peerReadAt,
         messages: c.messages.slice(-200),
         moments: c.moments.slice(-50),
       });
@@ -576,12 +696,10 @@ function handle(ws, msg) {
 
     case 'read': {
       const peerId = msg.peerId;
-      if (!me.unread) me.unread = {};
-      if (me.unread[peerId]) {
-        me.unread[peerId] = 0;
-        markDirty();
-        pushSocial(me.id);
-      }
+      if (!validId(peerId) || !isFriend(me, peerId)) return;
+      if (me.unread) me.unread[peerId] = 0;
+      markRead(me.id, peerId);
+      pushSocial(me.id);
       break;
     }
 
@@ -682,7 +800,7 @@ function handle(ws, msg) {
             requireInteraction: true,
             urgency: 'high',
             ttl: 90,
-          });
+          }).catch(() => {});
         }
         // 既不在线、也没有推送订阅, 才判定为"不在线"
         if (!ok && !((target && target.push) || []).length) send(ws, 'callOffline', { to });
@@ -778,17 +896,23 @@ function pushMessage(fromId, toId, m) {
       peerId: fromId,
       tag: `lc-msg-${fromId}`,
       at: m.at,
+      unread: to.unread[fromId] || 1,
       ttl: 43200,
-    });
+    }).catch(() => {});
   }
 }
 
-// 心跳
+// 心跳: 30 秒一次, 连续一次没回就断开(移动端后台会被系统冻结, 必须服务端主动清掉)
 const heartbeat = setInterval(() => {
   for (const ws of wss.clients) {
-    if (ws.isAlive === false) { ws.terminate(); continue; }
+    if (ws.isAlive === false) {
+      const info = sockets.get(ws);
+      if (info && info.userId) touchLastSeen(info.userId);
+      ws.terminate();
+      continue;
+    }
     ws.isAlive = false;
-    try { ws.ping(); } catch {}
+    try { ws.ping(); } catch { /* 忽略 */ }
   }
 }, 30000);
 
@@ -803,6 +927,8 @@ function shutdown(sig) {
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));
+// 未处理的 Promise 拒绝不应该让整个服务退出(推送/网络抖动都会走到这里)
+process.on('unhandledRejection', (e) => { console.error('[server] 未处理的 Promise 拒绝:', e); });
 process.on('uncaughtException', (e) => { console.error(e); try { flushSync(); } catch {} process.exit(1); });
 
 server.listen(PORT, process.env.HOST || '0.0.0.0', () => {

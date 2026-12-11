@@ -81,6 +81,7 @@ before(async () => {
       ...process.env,
       PORT: String(PORT),
       DATA_FILE: path.join(tmpDir, 'messages.json'),
+      FILES_DIR: path.join(tmpDir, 'files'),
       PUBLIC_HOST: 'chat.example.test',
     },
     stdio: ['ignore', 'pipe', 'pipe'],
@@ -436,4 +437,84 @@ test('HTTPS: /api/info 返回规范地址', async () => {
   const j = await r.json();
   assert.equal(j.canonical, 'https://chat.example.test/');
   assert.equal(j.push, true);
+});
+
+test('文件: 语音按文件头给类型, 且支持 Range(iOS 播放的前提)', async () => {
+  // 造一个最小的 MP4 头(ftyp 在偏移 4), 扩展名故意写成 .webm 模拟「名不副实」
+  const body = Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftypM4A '), Buffer.alloc(64, 7)]);
+
+  const up = await fetch(`${BASE}/api/upload`, {
+    method: 'POST',
+    body,
+    headers: { 'X-File-Ext': '.webm' },
+  });
+  assert.equal(up.status, 200);
+  const j = await up.json();
+  assert.equal(j.mime, 'audio/mp4', '应按文件头识别出真实容器');
+
+  const full = await fetch(`${BASE}${j.url}`);
+  assert.equal(full.status, 200);
+  assert.equal(full.headers.get('content-type'), 'audio/mp4', '不能回 octet-stream');
+  assert.equal(full.headers.get('accept-ranges'), 'bytes');
+
+  // iOS Safari 播放前会先发 Range: bytes=0-1 探测
+  const part = await fetch(`${BASE}${j.url}`, { headers: { Range: 'bytes=0-1' } });
+  assert.equal(part.status, 206, '必须回 206, 否则 iPhone 上语音点了没声音');
+  assert.equal(part.headers.get('content-range'), `bytes 0-1/${body.length}`);
+  const buf = Buffer.from(await part.arrayBuffer());
+  assert.equal(buf.length, 2);
+
+  // 后缀范围: 最后 4 字节
+  const tail = await fetch(`${BASE}${j.url}`, { headers: { Range: 'bytes=-4' } });
+  assert.equal(tail.status, 206);
+  assert.equal(Buffer.from(await tail.arrayBuffer()).length, 4);
+
+  // 越界范围 → 416
+  const bad = await fetch(`${BASE}${j.url}`, { headers: { Range: `bytes=${body.length + 10}-` } });
+  assert.equal(bad.status, 416);
+});
+
+test('已读回执: 对方打开会话后, 我收到 readReceipt 并能据此判断已读', async () => {
+  const a = new Client('A');
+  const b = new Client('B');
+  const wa = await a.connect(token('alpha'), '小A');
+  const wb = await b.connect(token('beta'), '小B');
+
+  a.clear(); b.clear();
+  a.send({ type: 'chat', to: wb.me.id, text: '看看这条' });
+  await b.waitFor('message', (m) => m.message?.text === '看看这条');
+
+  // B 打开会话 → A 收到回执
+  b.send({ type: 'openChat', peerId: wa.me.id });
+  const rc = await a.waitFor('readReceipt', (m) => m.peerId === wb.me.id);
+  assert.ok(rc.at > 0, '回执应带时间戳');
+
+  // A 再打开会话时, chatOpened 里带着「对方读到哪一刻」
+  a.clear();
+  a.send({ type: 'openChat', peerId: wb.me.id });
+  const opened = await a.waitFor('chatOpened');
+  assert.ok(opened.peerReadAt >= rc.at, 'chatOpened 应带 peerReadAt');
+  assert.equal(typeof opened.lastSeen, 'number', 'chatOpened 应带对方最近在线时间');
+
+  a.close(); b.close();
+});
+
+test('在线状态: 好友项带 lastSeen, 对方下线后更新', async () => {
+  const a = new Client('A');
+  const b = new Client('B');
+  const wa = await a.connect(token('alpha'), '小A');
+  const wb = await b.connect(token('beta'), '小B');
+
+  const s1 = await a.waitFor('socialUpdate', (m) => (m.friends || []).some((f) => f.id === wb.me.id));
+  const f1 = s1.friends.find((x) => x.id === wb.me.id);
+  assert.equal(f1.online, true);
+  assert.ok(f1.lastSeen > 0, '好友项应带最近在线时间');
+
+  b.close();
+  const s2 = await a.waitFor('socialUpdate', (m) => (m.friends || []).some((f) => f.id === wb.me.id && f.online === false));
+  const f2 = s2.friends.find((x) => x.id === wb.me.id);
+  assert.ok(f2.lastSeen >= f1.lastSeen, '下线时应刷新最近在线时间');
+  assert.ok(wa.me.id);
+
+  a.close();
 });
