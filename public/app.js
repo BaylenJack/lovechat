@@ -194,6 +194,30 @@ let pendingIce = [];
 let iceRestartCount = 0;
 let muted = false;
 let speakerOn = false;
+let callRingTimer = null; // 呼叫超时: 响太久没人接就当未接来电
+const CALL_RING_TIMEOUT = 40000;
+
+// 未接来电留言: 通话没接通时弹出, 录一段语音挂在「未接来电」上发过去
+const NOTE_REASON_TEXT = {
+  offline: '对方不在线',
+  noanswer: '对方无人接听',
+  rejected: '对方拒绝了通话',
+  busy: '对方忙线中',
+};
+const noteState = {
+  open: false,
+  peerId: '',
+  reason: 'noanswer',
+  recording: false,
+  mr: null,
+  stream: null,
+  chunks: [],
+  start: 0,
+  raf: 0,
+  meterRaf: 0,
+  ctx: null,
+  analyser: null,
+};
 // 通话降噪(默认开启, 用户可关)
 let noiseOn = store.get(KEY.noise) !== '0';
 // 后台推送
@@ -385,6 +409,11 @@ function handle(m) {
       onMessage(m.peerId, m.message, m.self);
       break;
 
+    case 'messageUpdate':
+      // 未接来电上挂了一条留言: 原地把那一行换成带语音的卡片
+      if (m.message && m.peerId === activePeerId) replaceMessageRow(m.message);
+      break;
+
     case 'readReceipt':
       // 对方读到了哪一刻: 把我的消息从「未读」翻成「已读」
       if (m.peerId === activePeerId) {
@@ -442,9 +471,12 @@ function handle(m) {
       handleCall(m.from, m.fromName, m.action);
       break;
 
-    case 'callOffline':
+    case 'callOffline': {
+      const id = callPeer ? callPeer.id : m.to;
       endCall('对方不在线');
+      if (id) openNotePrompt(id, 'offline');
       break;
+    }
 
     case 'pushReady':
       updateNotifyUI();
@@ -716,6 +748,7 @@ function onMessage(peerId, m, self) {
 function previewOf(m) {
   if (m.kind === 'text') return m.text;
   if (m.kind === 'voice') return `[语音] ${m.duration || 0}"`;
+  if (m.kind === 'call') return m.url ? '[未接来电留言]' : '[未接来电]';
   if (m.kind === 'image') return '[图片]';
   return `[文件] ${m.name || ''}`;
 }
@@ -746,6 +779,19 @@ function renderMessage(m, isHistory = false, container = null) {
   if (!m || !m.id) return;
   const mine = !!(me && m.from === me.id);
   const parent = container || $('msgList');
+
+  // 没带留言的未接来电: 居中的一行小字, 不占气泡
+  if (m.kind === 'call' && !m.url) {
+    const sys = document.createElement('div');
+    sys.className = 'sys-note' + (isHistory ? '' : ' enter');
+    sys.dataset.id = m.id;
+    sys.dataset.at = String(m.at || 0);
+    sys.textContent = `${mine ? '对方未接听' : '未接来电'} · ${fmtTime(m.at)}`;
+    renderedIds.add(m.id);
+    parent.appendChild(sys);
+    return;
+  }
+
   const row = document.createElement('div');
   row.className = 'msg ' + (mine ? 'mine' : 'peer') + (isHistory ? '' : ' enter');
   row.dataset.id = m.id;
@@ -815,6 +861,37 @@ function renderMessage(m, isHistory = false, container = null) {
     }
 
     body.appendChild(wrap);
+  } else if (m.kind === 'call' && m.url) {
+    // 未接来电 + 留言: 上面一行小字说明来历, 下面是可播放的语音条
+    const dur = Math.max(1, Math.round(Number(m.duration) || 0));
+    const wrap = document.createElement('div');
+    wrap.className = 'voice-row';
+
+    bubble.classList.add('voice-msg', 'call-note');
+    bubble.style.setProperty('--v-w', `${voiceWidth(dur)}px`);
+    bubble.style.setProperty('--p', '0');
+    bubble.innerHTML = `<span class="v-wave">${ICON.wave}</span><span class="v-prog"></span>`;
+    bubble.setAttribute('role', 'button');
+    bubble.setAttribute('aria-label', `未接来电留言 ${dur} 秒`);
+    bubble.onclick = () => startVoice(bubble, m);
+    prewarmVoice(m);
+
+    const durEl = document.createElement('span');
+    durEl.className = 'v-dur';
+    durEl.textContent = `${dur}″`;
+    wrap.append(bubble, durEl);
+    if (m.url) voiceDom.set(m.url, { durEl, bubble });
+
+    if (!mine && !isVoiceRead(m.id)) {
+      const dot = document.createElement('i');
+      dot.className = 'v-dot';
+      wrap.appendChild(dot);
+    }
+
+    const cap = document.createElement('div');
+    cap.className = 'call-note-cap';
+    cap.textContent = mine ? '未接来电 · 我的留言' : '未接来电 · 留言';
+    body.append(cap, wrap);
   } else if (m.kind === 'file') {
     bubble.classList.add('file');
     bubble.innerHTML = `<span class="f-icon">${ICON.file}</span><span class="f-name"></span>`;
@@ -851,6 +928,24 @@ function updateReadStatuses() {
       st.classList.add('flash');
     }
   }
+}
+
+// 服务端改了一条已经存在的消息(未接来电挂上留言): 原地把那一行换掉, 不整页重绘
+function replaceMessageRow(m) {
+  if (!m || !m.id) return;
+  const i = messages.findIndex((x) => x.id === m.id);
+  if (i >= 0) messages[i] = m;
+  const list = $('msgList');
+  let old = null;
+  for (const r of list.children) {
+    if (r.dataset && r.dataset.id === m.id) { old = r; break; }
+  }
+  if (!old) return;
+  if (voicePlayer && voicePlayer.bubble && old.contains(voicePlayer.bubble)) stopVoice();
+  const holder = document.createElement('div');
+  renderMessage(m, true, holder);
+  const fresh = holder.firstElementChild;
+  if (fresh) old.replaceWith(fresh);
 }
 
 function showImagePreview(src) {
@@ -1644,7 +1739,8 @@ function playRemoteAudio(stream) {
 
 async function startCall() {
   if (callState !== 'idle' || !peer) return;
-  if (!peer.online) return toast('对方不在线，无法发起通话');
+  // 对方不在线: 不必白响一场, 直接问要不要留个言
+  if (!peer.online) return openNotePrompt(peer.id, 'offline');
   callPeer = { ...peer };
   try {
     localStream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
@@ -1665,6 +1761,23 @@ async function startCall() {
   send({ type: 'call', to: callPeer.id, action: 'invite' });
   send({ type: 'signal', to: callPeer.id, signal: { type: 'offer', sdp: pc.localDescription } });
   showCallUI('calling');
+  armRingTimeout();
+}
+
+// 响铃超时: 一直没人接就按未接来电处理, 并给出留言入口
+function armRingTimeout() {
+  clearRingTimeout();
+  callRingTimer = setTimeout(() => {
+    callRingTimer = null;
+    if (callState !== 'calling' || !callPeer) return;
+    const id = callPeer.id;
+    endCall('对方无人接听');
+    openNotePrompt(id, 'noanswer');
+  }, CALL_RING_TIMEOUT);
+}
+
+function clearRingTimeout() {
+  if (callRingTimer) { clearTimeout(callRingTimer); callRingTimer = null; }
 }
 
 function handleCall(from, fromName, action) {
@@ -1674,6 +1787,7 @@ function handleCall(from, fromName, action) {
       send({ type: 'call', to: from, action: 'busy' });
       return;
     }
+    if (noteState.open) closeNotePrompt(); // 正在留言时来了新电话: 留言先放一边
     callPeer = { id: from, name: fromName || nameOf(from), avatar: avatarOf(from) };
     callState = 'ringing';
     pendingOffer = null;
@@ -1685,13 +1799,16 @@ function handleCall(from, fromName, action) {
     if (navigator.vibrate) navigator.vibrate([260, 160, 260]);
   } else if (action === 'busy') {
     endCall(`${fromName || '对方'} 忙线中`);
+    openNotePrompt(from, 'busy');
   } else if (action === 'accept') {
+    clearRingTimeout();
     if (callState === 'calling') {
       callState = 'talking';
       showCallUI('talking');
     }
   } else if (action === 'reject') {
     endCall('对方拒绝了通话');
+    openNotePrompt(from, 'rejected');
   } else if (action === 'hangup') {
     endCall('通话已结束');
   }
@@ -1872,6 +1989,7 @@ function restoreCall() {
 
 function endCall(reason) {
   if (callState === 'idle') return;
+  clearRingTimeout();
   const target = callPeer;
   if (target && (callState === 'talking' || callState === 'calling' || callState === 'reconnecting')) {
     send({ type: 'call', to: target.id, action: 'hangup' });
@@ -2031,6 +2149,198 @@ function toggleNoise() {
   updateNoiseUI();
   applyNoiseToLiveTrack();
   toast(noiseOn ? '降噪已开启' : '降噪已关闭，环境声会更明显');
+}
+
+// ---------- 未接来电留言 ----------
+// 通话没接通时弹出: 先把「未接来电」记进聊天(对方即使没看到留言也知道你打过),
+// 然后可以录一段语音挂在这条记录上发过去 —— 把「打不通」变成一次说得上的沟通。
+
+function openNotePrompt(peerId, reason) {
+  if (!peerId || callState !== 'idle' || noteState.open) return;
+  Object.assign(noteState, {
+    open: true, peerId, reason: reason || 'noanswer',
+    recording: false, mr: null, stream: null, chunks: [], start: 0,
+  });
+  paintAvatar($('noteAvatar'), peerId, avatarOf(peerId));
+  $('noteTitle').textContent = nameOf(peerId);
+  $('noteSub').textContent = NOTE_REASON_TEXT[reason] || '通话未接通';
+  $('noteHint').textContent = '给 TA 留一段话吧';
+  $('noteRec').classList.add('hidden');
+  $('noteStart').classList.remove('hidden');
+  $('noteSend').classList.add('hidden');
+  $('noteOverlay').classList.remove('hidden');
+  send({ type: 'callMiss', to: peerId, reason: reason || 'noanswer' });
+}
+
+function closeNotePrompt() {
+  if (noteState.recording) stopNoteRecording(false);
+  noteState.open = false;
+  noteState.peerId = '';
+  $('noteOverlay').classList.add('hidden');
+}
+
+function buildNoteBars() {
+  const box = $('noteBars');
+  if (box.childElementCount) return;
+  for (let i = 0; i < 22; i++) box.appendChild(document.createElement('i'));
+}
+
+// 留言界面的音量条(和按住说话共用同一套画法, 只是画在留言卡片里)
+function startNoteMeter(stream) {
+  try {
+    const ctx = new (window.AudioContext || window.webkitAudioContext)();
+    const src = ctx.createMediaStreamSource(stream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 256;
+    src.connect(analyser);
+    noteState.ctx = ctx;
+    noteState.analyser = analyser;
+    const buf = new Uint8Array(analyser.frequencyBinCount);
+    const bars = [...$('noteBars').children];
+    const mid = (bars.length - 1) / 2;
+    const loop = () => {
+      if (!noteState.recording || !noteState.analyser) return;
+      noteState.analyser.getByteFrequencyData(buf);
+      let sum = 0;
+      for (let i = 2; i < 42; i++) sum += buf[i];
+      const level = Math.min(1, sum / (40 * 170));
+      bars.forEach((b, i) => {
+        const dist = Math.abs(i - mid) / mid;
+        b.style.height = Math.round(6 + level * 50 * (1 - dist * 0.72)) + 'px';
+      });
+      noteState.meterRaf = requestAnimationFrame(loop);
+    };
+    noteState.meterRaf = requestAnimationFrame(loop);
+  } catch { /* 没有可视化也不影响录音 */ }
+}
+
+function stopNoteMeter() {
+  if (noteState.meterRaf) cancelAnimationFrame(noteState.meterRaf);
+  noteState.meterRaf = 0;
+  noteState.analyser = null;
+  if (noteState.ctx) { try { noteState.ctx.close(); } catch { /* 忽略 */ } noteState.ctx = null; }
+}
+
+function tickNoteTimer() {
+  if (!noteState.recording) return;
+  const sec = Math.floor((Date.now() - noteState.start) / 1000);
+  $('noteTimer').textContent = `0:${String(sec).padStart(2, '0')}`;
+  if (sec >= REC_MAX) { stopNoteRecording(true); return; } // 到 60 秒自动收尾发送
+  noteState.raf = requestAnimationFrame(tickNoteTimer);
+}
+
+async function startNoteRecording() {
+  if (!noteState.open || noteState.recording) return;
+  if (isRecording) return toast('正在录音，先把按住说话松开');
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    return toast('需要用 https 地址打开才能录音');
+  }
+  let stream;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
+  } catch (e) {
+    const name = e && e.name;
+    if (name === 'NotAllowedError' || name === 'SecurityError') toast('没有麦克风权限，请到系统设置里允许');
+    else if (name === 'NotFoundError') toast('没有找到麦克风');
+    else toast('无法访问麦克风');
+    return;
+  }
+  if (!noteState.open) { stream.getTracks().forEach((t) => t.stop()); return; }
+
+  // iOS Safari 不支持 webm, 优先挑它能录的容器
+  const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg']
+    .find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
+  let mr;
+  try { mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
+  catch {
+    try { mr = new MediaRecorder(stream); }
+    catch {
+      stream.getTracks().forEach((t) => t.stop());
+      return toast('当前浏览器不支持录音');
+    }
+  }
+  const chunks = []; // 每个 recorder 持有自己的数组: 最后一批 dataavailable 在 stop() 之后才到
+  mr.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+  mr.onerror = () => { if (noteState.recording) stopNoteRecording(false); };
+  noteState.stream = stream;
+  noteState.mr = mr;
+  noteState.chunks = chunks;
+  noteState.start = Date.now();
+  noteState.recording = true;
+  try { mr.start(); }
+  catch {
+    stream.getTracks().forEach((t) => t.stop());
+    noteState.stream = null;
+    noteState.mr = null;
+    noteState.recording = false;
+    return toast('录音启动失败，请重试');
+  }
+
+  buildNoteBars();
+  for (const b of $('noteBars').children) b.style.height = '6px';
+  $('noteTimer').textContent = '0:00';
+  $('noteRec').classList.remove('hidden');
+  $('noteStart').classList.add('hidden');
+  $('noteSend').classList.remove('hidden');
+  $('noteHint').textContent = '说完点「发送」';
+  startNoteMeter(stream);
+  tickNoteTimer();
+}
+
+function stopNoteRecording(sendIt) {
+  if (!noteState.recording || !noteState.mr) return;
+  noteState.recording = false;
+  cancelAnimationFrame(noteState.raf);
+  stopNoteMeter();
+
+  const mr = noteState.mr;
+  const stream = noteState.stream;
+  const chunks = noteState.chunks;
+  const peerId = noteState.peerId;
+  const dur = Math.max(1, Math.round((Date.now() - noteState.start) / 1000));
+  noteState.mr = null;
+  noteState.stream = null;
+  noteState.chunks = [];
+  $('noteRec').classList.add('hidden');
+
+  let finished = false;
+  let guard = null;
+  const finish = async () => {
+    if (finished) return;
+    finished = true;
+    if (guard) clearTimeout(guard);
+    if (stream) stream.getTracks().forEach((t) => t.stop());
+    if (!sendIt) return;
+    if (!chunks.length) return toast('没录到声音，请再说久一点');
+    const declared = (mr.mimeType || 'audio/webm').split(';')[0];
+    const blob = new Blob(chunks, { type: declared });
+    if (!blob.size) return toast('没录到声音，请再说久一点');
+    let type = '';
+    try { type = sniffAudioType(await blob.slice(0, 16).arrayBuffer()); } catch { /* 忽略 */ }
+    if (!type) type = declared;
+    const ext = /mp4|aac|m4a/.test(type) ? '.m4a' : /ogg/.test(type) ? '.ogg' : '.webm';
+    const file = new File([blob], `note${ext}`, { type });
+    // iOS 容器里的时长不可信, 以解码出的真实长度为准
+    const real = await measureAudioSeconds(blob);
+    const sendDur = real > 0 ? Math.min(dur, Math.max(1, Math.round(real))) : dur;
+    toast('发送中…');
+    try {
+      const url = await uploadFile(file);
+      if (!send({ type: 'callNote', to: peerId, url, mime: type, name: file.name, duration: sendDur })) return;
+      closeNotePrompt();
+      toast('留言已发送');
+    } catch {
+      closeNotePrompt();
+      toast('留言上传失败，请重试');
+    }
+  };
+
+  mr.onstop = finish;
+  guard = setTimeout(finish, 1500); // 个别浏览器 stop() 之后不触发 onstop
+  try {
+    if (mr.state === 'inactive') finish();
+    else mr.stop();
+  } catch { finish(); }
 }
 
 // ================= 9. 输入栏 / 面板 / 上传 =================
@@ -2339,6 +2649,17 @@ $('callMinBtn').onclick = minimizeCall;
 $('miniRestore').onclick = (e) => { e.stopPropagation(); restoreCall(); };
 $('miniHangup').onclick = (e) => { e.stopPropagation(); endCall(); };
 $('callNoiseBtn').onclick = toggleNoise;
+
+// 未接来电留言界面
+$('noteStart').onclick = () => { ensureAudioCtx(); startNoteRecording(); };
+$('noteSend').onclick = () => stopNoteRecording(true);
+$('noteCancel').onclick = closeNotePrompt;
+$('noteOverlay').addEventListener('click', (e) => {
+  if (e.target === $('noteOverlay') && !noteState.recording) closeNotePrompt();
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && noteState.open && !noteState.recording) closeNotePrompt();
+});
 
 // ================= 10. 头像裁剪 =================
 function loadImage(url) {

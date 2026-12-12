@@ -24,6 +24,11 @@ const MAX_CONV_HISTORY = 300; // 每个会话保留最近 300 条
 const MAX_MOMENTS = 300; // 朋友圈时间线保留最近 300 条
 const MAX_COMMENTS = 200; // 每条动态最多保留 200 条评论
 const MAX_FRIENDS = 200;
+// 未接来电 / 通话留言
+const MAX_NOTE_SEC = 60; // 留言最长 60 秒
+const CALL_MISS_REASONS = new Set(['offline', 'noanswer', 'rejected', 'busy', 'note']);
+const MISS_DEDUPE_MS = 3 * 60 * 1000; // 3 分钟内反复打不通, 只留一条未接来电
+const NOTE_ATTACH_MS = 15 * 60 * 1000; // 15 分钟内录的留言, 挂在最近那条未接来电上
 
 // 规范访问地址: 手机端必须走 HTTPS 才能开通知 / 拍照 / 后台推送。
 // 通过 IP 或 http 直接访问时, 一律 302 到规范地址, 避免用户卡在「不支持通知」的非安全上下文。
@@ -455,6 +460,7 @@ const previewOf = (m) => {
   if (!m) return '';
   if (m.kind === 'text') return m.text.slice(0, 60);
   if (m.kind === 'voice') return '[语音]';
+  if (m.kind === 'call') return m.url ? '[未接来电留言]' : '[未接来电]';
   if (m.kind === 'image') return '[图片]';
   return `[文件] ${m.name || ''}`;
 };
@@ -539,10 +545,24 @@ function lastMessage(a, b) {
   const m = c.messages[c.messages.length - 1];
   return {
     kind: m.kind,
-    text: m.kind === 'text' ? m.text.slice(0, 40) : m.kind === 'voice' ? '[语音]' : m.kind === 'image' ? '[图片]' : '[文件]',
+    text: m.kind === 'text' ? m.text.slice(0, 40)
+      : m.kind === 'voice' ? '[语音]'
+      : m.kind === 'call' ? (m.url ? '[未接来电留言]' : '[未接来电]')
+      : m.kind === 'image' ? '[图片]' : '[文件]',
     at: m.at,
     mine: m.from === a,
   };
+}
+
+// 我打给对方的最近一条「未接来电」(留言要挂在它上面)
+function lastCallMessage(fromId, toId) {
+  const c = store.convs[convKey(fromId, toId)];
+  if (!c || !Array.isArray(c.messages)) return null;
+  for (let i = c.messages.length - 1; i >= 0; i--) {
+    const m = c.messages[i];
+    if (m && m.kind === 'call' && m.from === fromId) return m;
+  }
+  return null;
 }
 
 // 好友列表 + 待处理好友请求(任何关系变化都整包下发, 前端无需增量合并)
@@ -900,6 +920,81 @@ function handle(ws, msg) {
       break;
     }
 
+    // ---- 未接来电 / 通话留言 ----
+    // 打过去没接通(不在线 / 无人接听 / 被拒 / 忙线)时记一条「未接来电」,
+    // 之后录的留言直接挂在这条记录上, 对方看到的是一张「未接来电 + 留言」的卡片。
+    case 'callMiss': {
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      const reason = CALL_MISS_REASONS.has(msg.reason) ? msg.reason : 'noanswer';
+      const now = Date.now();
+      const prev = lastCallMessage(me.id, to);
+      // 短时间内反复打不通: 只把时间刷新一下, 不往聊天里刷一串未接来电
+      if (prev && !prev.url && now - prev.at < MISS_DEDUPE_MS) {
+        prev.at = now;
+        prev.reason = reason;
+        markDirty();
+        deliver(me.id, 'messageUpdate', { peerId: to, message: prev });
+        deliver(to, 'messageUpdate', { peerId: me.id, message: prev });
+        break;
+      }
+      const m = { id: uuidv4(), from: me.id, fromName: me.name, kind: 'call', reason, at: now };
+      pushMessage(me.id, to, m, {
+        type: 'missedcall',
+        title: `${me.name} 未接来电`,
+        body: '给你打了语音通话，没接通',
+        peerId: me.id,
+        tag: `lc-miss-${me.id}`,
+        at: m.at,
+        ttl: 43200,
+      });
+      break;
+    }
+
+    case 'callNote': {
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      if (!validUrl(msg.url)) return send(ws, 'error', { error: '留言文件地址不合法' });
+      const note = {
+        url: msg.url,
+        mime: clip(msg.mime, 64),
+        name: clip(msg.name, 128) || '留言',
+        duration: msg.duration ? Math.min(parseInt(msg.duration, 10) || 0, MAX_NOTE_SEC) : 0,
+      };
+      const push = {
+        type: 'voicemail',
+        title: `${me.name} 的未接来电留言`,
+        body: '给你留了一段语音，点开就能听',
+        peerId: me.id,
+        tag: `lc-miss-${me.id}`,
+        at: Date.now(),
+        ttl: 43200,
+      };
+      const prev = lastCallMessage(me.id, to);
+      if (prev && !prev.url && Date.now() - prev.at < NOTE_ATTACH_MS) {
+        // 挂到最近那条未接来电上: 聊天里只有一张卡片, 不会一左一右两条
+        Object.assign(prev, note, { noteAt: Date.now() });
+        markDirty();
+        const target = store.users[to];
+        if (target) {
+          target.unread = target.unread || {};
+          target.unread[me.id] = (target.unread[me.id] || 0) + 1;
+        }
+        deliver(me.id, 'messageUpdate', { peerId: to, message: prev });
+        deliver(to, 'messageUpdate', { peerId: me.id, message: prev });
+        pushSocial(to);
+        pushSocial(me.id);
+        if (target && shouldPush(to)) {
+          sendPush(target, { ...push, unread: target.unread[me.id] || 1 }).catch(() => {});
+        }
+        break;
+      }
+      // 没有可挂的未接来电(比如隔了很久才录): 单独发一条带留言的记录
+      const m = { id: uuidv4(), from: me.id, fromName: me.name, kind: 'call', reason: 'note', at: Date.now(), ...note };
+      pushMessage(me.id, to, m, push);
+      break;
+    }
+
     // ---- 朋友圈(全局时间线, 好友关系 + 发布权限双重过滤) ----
     case 'momentsOpen': {
       send(ws, 'momentsFeed', { moments: momentsFeedFor(me.id) });
@@ -1043,7 +1138,8 @@ function acceptFriend(a, b) {
   pushSocial(b.id);
 }
 
-function pushMessage(fromId, toId, m) {
+// push: 可选, 自定义推送内容(未接来电 / 留言用更明确的标题和 tag)
+function pushMessage(fromId, toId, m, push = null) {
   const c = convOf(fromId, toId, true);
   c.messages.push(m);
   if (c.messages.length > MAX_CONV_HISTORY) c.messages.splice(0, c.messages.length - MAX_CONV_HISTORY);
@@ -1061,7 +1157,7 @@ function pushMessage(fromId, toId, m) {
 
   // 对方看不见页面(关掉/后台)时用系统推送兜底
   if (to && shouldPush(toId)) {
-    sendPush(to, {
+    sendPush(to, push || {
       type: 'message',
       title: store.users[fromId]?.name || '新消息',
       body: previewOf(m),

@@ -14,7 +14,7 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23fbeee9'/><path d='M16 25.2s-9.2-5.7-9.2-11.5A5.2 5.2 0 0 1 16 9.5a5.2 5.2 0 0 1 9.2 4.2c0 5.8-9.2 11.5-9.2 11.5z' fill='%23e8603c'/></svg>">
 <link rel="apple-touch-icon" href="/icons/icon.svg">
-<link rel="stylesheet" href="/style.css?v=11">
+<link rel="stylesheet" href="/style.css?v=12">
 </head>
 <body>
 
@@ -293,6 +293,25 @@
   </div>
 </div>
 
+<!-- ===== 未接来电留言 ===== -->
+<div id="noteOverlay" class="note-screen hidden">
+  <div class="note-card" role="dialog" aria-label="未接来电留言">
+    <div class="avatar note-avatar" id="noteAvatar"></div>
+    <div class="note-title" id="noteTitle">对方</div>
+    <div class="note-sub" id="noteSub">通话未接通</div>
+    <div class="note-rec hidden" id="noteRec">
+      <div class="rec-bars note-bars" id="noteBars"></div>
+      <div class="rec-timer note-timer" id="noteTimer">0:00</div>
+    </div>
+    <div class="note-hint" id="noteHint">给 TA 留一段话吧</div>
+    <div class="note-actions">
+      <button id="noteCancel" class="btn-mini ghost" type="button">取消</button>
+      <button id="noteStart" class="btn-mini" type="button">留个言</button>
+      <button id="noteSend" class="btn-mini hidden" type="button">发送</button>
+    </div>
+  </div>
+</div>
+
 <!-- ===== 设置面板 ===== -->
 <div id="settingsOverlay" class="sheet-overlay hidden">
   <div class="sheet-card settings-card">
@@ -415,6 +434,6 @@
 </div>
 
 <div id="toast" class="toast"></div>
-<script src="/app.js?v=11"></script>
+<script src="/app.js?v=12"></script>
 </body>
 </html>

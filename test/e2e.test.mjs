@@ -677,3 +677,87 @@ test('在线状态: 好友项带 lastSeen, 对方下线后更新', async () => {
 
   a.close();
 });
+
+// 已是好友就直接用, 否则现加
+async function ensureFriends(a, b, wa, wb) {
+  if ((wa.friends || []).some((f) => f.id === wb.me.id)) return;
+  await befriend(a, b, wa, wb);
+}
+
+test('未接来电留言: 记录未接来电 → 留言挂上去 → 双方同步', async () => {
+  const a = new Client('A');
+  const b = new Client('B');
+  const wa = await a.connect(token('alpha'), '小A');
+  const wb = await b.connect(token('beta'), '小B');
+  await ensureFriends(a, b, wa, wb);
+
+  a.clear(); b.clear();
+  a.send({ type: 'callMiss', to: wb.me.id, reason: 'noanswer' });
+  const mine = await a.waitFor('message', (m) => m.self && m.message.kind === 'call');
+  const theirs = await b.waitFor('message', (m) => m.message.kind === 'call');
+  assert.equal(mine.message.reason, 'noanswer');
+  assert.equal(theirs.message.id, mine.message.id, '双方应是同一条未接来电');
+  assert.equal(theirs.message.url, undefined, '此时还没有留言');
+
+  // 短时间内又打不通: 只刷新那一条, 不往聊天里刷一串
+  a.clear(); b.clear();
+  a.send({ type: 'callMiss', to: wb.me.id, reason: 'offline' });
+  const upd = await b.waitFor('messageUpdate');
+  assert.equal(upd.message.id, mine.message.id);
+  assert.equal(upd.message.reason, 'offline');
+  await new Promise((r) => setTimeout(r, 150));
+  assert.equal(b.msgs.filter((m) => m.type === 'message').length, 0, '不应新增未接来电');
+
+  // 留言挂在最近那条未接来电上
+  a.clear(); b.clear();
+  a.send({ type: 'callNote', to: wb.me.id, url: '/api/file/note-e2e.m4a', mime: 'audio/mp4', name: 'note.m4a', duration: 7 });
+  const upA = await a.waitFor('messageUpdate');
+  const upB = await b.waitFor('messageUpdate');
+  assert.equal(upA.message.id, mine.message.id, '留言应挂在未接来电上, 而不是新发一条');
+  assert.equal(upB.message.url, '/api/file/note-e2e.m4a');
+  assert.equal(upB.message.duration, 7);
+  assert.equal(upB.peerId, wa.me.id);
+
+  // 对方打开会话: 历史里只有这一条, 且带留言
+  b.send({ type: 'openChat', peerId: wa.me.id });
+  const opened = await b.waitFor('chatOpened');
+  const calls = opened.messages.filter((m) => m.kind === 'call');
+  assert.equal(calls.length, 1, '聊天里应只有一条未接来电卡片');
+  assert.equal(calls[0].url, '/api/file/note-e2e.m4a');
+
+  a.close(); b.close();
+});
+
+test('未接来电留言: 非好友 / 非法地址被拒绝, 时长封顶 60 秒', async () => {
+  const a = new Client('A');
+  const b = new Client('B');
+  const c = new Client('C');
+  const wa = await a.connect(token('alpha'), '小A');
+  const wb = await b.connect(token('beta'), '小B');
+  const wc = await c.connect(token('gamma'), '路人');
+  await ensureFriends(a, b, wa, wb);
+
+  c.clear();
+  c.send({ type: 'callMiss', to: wa.me.id, reason: 'offline' });
+  const e1 = await c.waitFor('error');
+  assert.match(e1.error, /好友/);
+
+  c.clear();
+  c.send({ type: 'callNote', to: wa.me.id, url: '/api/file/x.m4a', duration: 5 });
+  const e2 = await c.waitFor('error');
+  assert.match(e2.error, /好友/);
+
+  a.clear();
+  a.send({ type: 'callNote', to: wb.me.id, url: 'https://evil.example/x.m4a' });
+  const e3 = await a.waitFor('error');
+  assert.match(e3.error, /不合法/);
+
+  // 没有可挂的未接来电时, 留言单独成一条; 时长按 60 秒封顶
+  a.clear();
+  a.send({ type: 'callNote', to: wb.me.id, url: '/api/file/long-note.m4a', duration: 600 });
+  const m = await a.waitFor('message', (x) => x.self && x.message.kind === 'call');
+  assert.equal(m.message.duration, 60, '留言时长应封顶 60 秒');
+  assert.ok(wc.me.id);
+
+  a.close(); b.close(); c.close();
+});
