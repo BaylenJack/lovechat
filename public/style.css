@@ -1520,8 +1520,45 @@ svg {
   background: var(--surface-2);
 }
 
-.moment-like {
+.moment-cmt-btn {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 10px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  font-size: 12px;
+  color: var(--ink-2);
+  transition: background var(--fast), color var(--fast);
+}
+
+.moment-cmt-btn .cmt-ico {
+  display: flex;
+  align-items: center;
+  color: var(--ink-4);
+  transition: color var(--fast);
+}
+
+.moment-cmt-btn .cmt-ico svg {
+  width: 13px;
+  height: 13px;
+}
+
+.moment-cmt-btn:active {
+  background: var(--surface-3);
+  color: var(--ink-1);
+}
+
+.moment-cmt-btn:active .cmt-ico {
+  color: var(--ink-2);
+}
+
+.moment-cmt-btn .cmt-count {
+  font-variant-numeric: tabular-nums;
+}
+
+.moment-like {
   display: inline-flex;
   align-items: center;
   gap: 5px;
@@ -1564,6 +1601,135 @@ svg {
 
 .moment-like .like-count {
   font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 点赞 / 评论 区块 ---------- */
+.moment-social {
+  margin-top: 9px;
+  padding: 7px 10px;
+  border-radius: var(--r-xs);
+  background: var(--surface-2);
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.moment-like-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  color: var(--ink-2);
+  font-weight: 500;
+}
+
+.moment-like-row .lk-ico {
+  flex: 0 0 auto;
+  display: flex;
+  margin-top: 3px;
+  color: var(--accent);
+}
+
+.moment-like-row .lk-ico svg {
+  width: 12px;
+  height: 12px;
+}
+
+.moment-like-row .lk-ico svg path {
+  fill: currentColor;
+}
+
+.moment-like-row .lk-names {
+  min-width: 0;
+  word-break: break-word;
+}
+
+.moment-like-row + .moment-comment,
+.moment-comment + .moment-comment {
+  margin-top: 3px;
+}
+
+.moment-like-row:not(:only-child) {
+  padding-bottom: 5px;
+  margin-bottom: 5px;
+  border-bottom: 1px solid var(--line);
+}
+
+.moment-comment {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  color: var(--ink-1);
+  word-break: break-word;
+  cursor: pointer;
+  border-radius: 6px;
+  transition: background var(--fast);
+}
+
+.moment-comment:active {
+  background: var(--surface-3);
+}
+
+.moment-comment b {
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.moment-comment .rp-word {
+  color: var(--ink-3);
+}
+
+.moment-comment-del {
+  margin-left: auto;
+  padding-left: 8px;
+  flex: 0 0 auto;
+  font-size: 11.5px;
+  color: var(--ink-4);
+  transition: color var(--fast);
+}
+
+.moment-comment-del.armed {
+  color: var(--danger);
+  font-weight: 600;
+}
+
+/* ---------- 评论输入条 ---------- */
+.comment-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 5;
+  background: rgba(31, 26, 23, 0.28);
+  animation: fadeIn 0.16s var(--ease) both;
+}
+
+.comment-bar-inner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 12px calc(9px + var(--safe-bottom));
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+  animation: riseIn 0.2s var(--ease) both;
+}
+
+.comment-input {
+  flex: 1;
+  min-width: 0;
+  height: 36px;
+  padding: 0 14px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+  font-size: 15px;
+  color: var(--ink-1);
+}
+
+.comment-input::placeholder {
+  color: var(--ink-4);
+}
+
+.comment-input:focus {
+  outline: none;
+  background: var(--surface-3);
 }
 
 /* ---------- 发布器 ---------- */

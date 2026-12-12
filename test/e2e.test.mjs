@@ -315,6 +315,80 @@ test('朋友圈: 默认全部好友可见, 点赞与删除同步', async () => {
   a.close(); b.close();
 });
 
+test('朋友圈: 评论 / 回复 / 删除权限', async () => {
+  const a = new Client('A');
+  const b = new Client('B');
+  const c = new Client('C');
+  const wa = await a.connect(token('cmt-a'), '小满');
+  const wb = await b.connect(token('cmt-b'), '阿眠');
+  const wc = await c.connect(token('cmt-c'), '知夏');
+  await befriend(a, b, wa, wb);
+  await befriend(a, c, wa, wc);
+
+  a.send({ type: 'momentPost', text: '今晚吃什么', images: [], scope: 'all' });
+  const mo = await b.waitFor('momentNew', (m) => m.moment?.text === '今晚吃什么');
+  const id = mo.moment.id;
+
+  // 1) 评论同步给所有看得到的人
+  b.send({ type: 'momentComment', id, text: '吃火锅吧' });
+  const upd = await a.waitFor('momentUpdate', (m) => m.moment?.id === id && m.moment.comments?.length === 1);
+  assert.equal(upd.moment.comments[0].author, wb.me.id);
+  assert.equal(upd.moment.comments[0].authorName, '阿眠');
+  assert.equal(upd.moment.comments[0].text, '吃火锅吧');
+  assert.equal(upd.moment.comments[0].replyTo, '');
+  await c.waitFor('momentUpdate', (m) => m.moment?.id === id && m.moment.comments?.length === 1);
+
+  // 2) 回复: 带上被回复的人
+  a.clear();
+  a.send({ type: 'momentComment', id, text: '好主意', replyTo: wb.me.id });
+  const upd2 = await a.waitFor('momentUpdate', (m) => m.moment?.id === id && m.moment.comments?.length === 2);
+  assert.equal(upd2.moment.comments[1].replyTo, wb.me.id);
+  assert.equal(upd2.moment.comments[1].replyToName, '阿眠');
+
+  // 3) 空评论被拒
+  a.clear();
+  a.send({ type: 'momentComment', id, text: '   ' });
+  const err = await a.waitFor('error');
+  assert.match(err.error, /不能为空/);
+
+  // 4) 看不到这条动态的人不能评论(知夏先被屏蔽)
+  a.send({ type: 'momentPost', text: '只给阿眠', images: [], scope: 'include', allow: [wb.me.id] });
+  const mo2 = await b.waitFor('momentNew', (m) => m.moment?.text === '只给阿眠');
+  c.clear();
+  c.send({ type: 'momentComment', id: mo2.moment.id, text: '偷偷评论' });
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(c.msgs.filter((m) => m.type === 'momentUpdate' && m.moment?.id === mo2.moment.id).length, 0);
+
+  // 5) 不能删别人的评论
+  const cid = upd.moment.comments[0].id;
+  c.clear();
+  c.send({ type: 'momentCommentDelete', id, commentId: cid });
+  const err2 = await c.waitFor('error');
+  assert.match(err2.error, /自己/);
+
+  // 6) 评论本人可以删
+  b.clear();
+  b.send({ type: 'momentCommentDelete', id, commentId: cid });
+  const upd3 = await b.waitFor('momentUpdate', (m) => m.moment?.id === id && m.moment.comments?.length === 1);
+  assert.ok(!upd3.moment.comments.some((x) => x.id === cid), '评论本人删除后应消失');
+
+  // 7) 动态作者也能删别人留下的评论
+  const last = upd3.moment.comments[0].id;
+  a.clear();
+  a.send({ type: 'momentCommentDelete', id, commentId: last });
+  const upd4 = await a.waitFor('momentUpdate', (m) => m.moment?.id === id && m.moment.comments?.length === 0);
+  assert.equal(upd4.moment.comments.length, 0);
+
+  // 8) 删除动态后评论一起没了
+  b.clear();
+  b.send({ type: 'momentComment', id, text: '最后一条' });
+  await b.waitFor('momentUpdate', (m) => m.moment?.id === id && m.moment.comments?.length === 1);
+  a.send({ type: 'momentDelete', id });
+  await b.waitFor('momentRemoved', (m) => (m.moment?.id || m.id) === id);
+
+  a.close(); b.close(); c.close();
+});
+
 test('朋友圈: 不给谁看 / 只给谁看 / 非好友不可见', async () => {
   const a = new Client('A');
   const b = new Client('B');

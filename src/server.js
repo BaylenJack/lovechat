@@ -22,6 +22,7 @@ const MAX_MSG = 5 * 1024 * 1024; // 单条消息 5MB 上限
 const MAX_UPLOAD = 10 * 1024 * 1024; // 上传上限 10MB
 const MAX_CONV_HISTORY = 300; // 每个会话保留最近 300 条
 const MAX_MOMENTS = 300; // 朋友圈时间线保留最近 300 条
+const MAX_COMMENTS = 200; // 每条动态最多保留 200 条评论
 const MAX_FRIENDS = 200;
 
 // 规范访问地址: 手机端必须走 HTTPS 才能开通知 / 拍照 / 后台推送。
@@ -82,6 +83,7 @@ function migrateLegacyMoments() {
         images: Array.isArray(mo.images) ? mo.images : [],
         at: mo.at || Date.now(),
         likes: Array.isArray(mo.likes) ? mo.likes : [],
+        comments: [],
         scope: 'include',
         allow: [a, b].filter((id) => id && id !== mo.author),
         deny: [],
@@ -138,10 +140,17 @@ function canSeeMoment(m, viewerId) {
 // 下发前补上作者当前的昵称/头像(改名换头像后旧动态也要跟着变)
 function decorateMoment(m) {
   const a = store.users[m.author];
+  const nameOf = (id, fallback) => (store.users[id] ? store.users[id].name : (fallback || '用户'));
   return {
     ...m,
     authorName: a ? a.name : (m.authorName || '用户'),
     authorAvatar: a ? (a.avatar || '') : '',
+    // 评论人改名后, 旧评论也要跟着变
+    comments: (m.comments || []).map((c) => ({
+      ...c,
+      authorName: nameOf(c.author, c.authorName),
+      replyToName: c.replyTo ? nameOf(c.replyTo, c.replyToName) : '',
+    })),
   };
 }
 
@@ -917,6 +926,7 @@ function handle(ws, msg) {
         images,
         at: Date.now(),
         likes: [],
+        comments: [],
         scope,
         allow,
         deny,
@@ -947,6 +957,53 @@ function handle(ws, msg) {
       if (!m || !canSeeMoment(m, me.id)) return;
       const i = m.likes.indexOf(me.id);
       if (i >= 0) m.likes.splice(i, 1); else m.likes.push(me.id);
+      markDirty();
+      broadcastMoment('momentUpdate', m);
+      break;
+    }
+
+    case 'momentComment': {
+      const m = store.moments.find((x) => x.id === msg.id);
+      if (!m || !canSeeMoment(m, me.id)) return;
+      const text = clip(msg.text, 200);
+      if (!text) return send(ws, 'error', { error: '评论不能为空' });
+      if (!Array.isArray(m.comments)) m.comments = [];
+      if (m.comments.length >= MAX_COMMENTS) return send(ws, 'error', { error: '评论太多了' });
+      // 回复对象必须是「看得到这条动态」的人, 否则会出现「回复了一个看不见的人」
+      const replyTo = validId(msg.replyTo) && msg.replyTo !== me.id && canSeeMoment(m, msg.replyTo) ? msg.replyTo : '';
+      const c = { id: uuidv4(), author: me.id, authorName: me.name, text, at: Date.now(), replyTo };
+      m.comments.push(c);
+      markDirty();
+      broadcastMoment('momentUpdate', m);
+
+      // 提醒动态作者和被回复的人
+      const targets = new Set();
+      if (m.author !== me.id) targets.add(m.author);
+      if (replyTo) targets.add(replyTo);
+      for (const uid of targets) {
+        const u = store.users[uid];
+        if (!u || !shouldPush(uid)) continue;
+        sendPush(u, {
+          type: 'moment',
+          title: uid === m.author ? `${me.name} 评论了你的朋友圈` : `${me.name} 回复了你`,
+          body: text.slice(0, 60),
+          tag: `lc-moment-${m.id}`,
+          at: c.at,
+          ttl: 43200,
+        }).catch(() => {});
+      }
+      break;
+    }
+
+    case 'momentCommentDelete': {
+      const m = store.moments.find((x) => x.id === msg.id);
+      if (!m || !canSeeMoment(m, me.id)) return;
+      const i = (m.comments || []).findIndex((x) => x.id === msg.commentId);
+      if (i < 0) return;
+      const c = m.comments[i];
+      // 评论本人和动态作者都能删
+      if (c.author !== me.id && m.author !== me.id) return send(ws, 'error', { error: '只能删除自己的评论' });
+      m.comments.splice(i, 1);
       markDirty();
       broadcastMoment('momentUpdate', m);
       break;

@@ -24,6 +24,7 @@ const ICON = {
   heart: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7.3-4.5-7.3-9.3A4.2 4.2 0 0 1 12 7.6a4.2 4.2 0 0 1 7.3 3.1C19.3 15.5 12 20 12 20z"/></svg>',
   lock: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.2" y="10.4" width="13.6" height="9.4" rx="2.2"/><path d="M8.4 10.4V8a3.6 3.6 0 0 1 7.2 0v2.4"/></svg>',
   check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.6 9.6 17 19 7.6"/></svg>',
+  comment: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12.4c0 3.9-3.6 7-8 7a9 9 0 0 1-2.6-.4L5.2 20.6l1-3.3A6.6 6.6 0 0 1 4 12.4c0-3.9 3.6-7 8-7s8 3.1 8 7z"/></svg>',
   // 语音条: 小喇叭 + 两道声波(播放时第二道会动)
   wave: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 9.6h2.9l4.3-3.5v11.8l-4.3-3.5H4.6z" fill="currentColor" stroke="none"/><path class="w1" d="M15.4 9.3a3.8 3.8 0 0 1 0 5.4"/><path class="w2" d="M18.2 6.8a7.2 7.2 0 0 1 0 10.4"/></svg>',
 };
@@ -169,6 +170,7 @@ let moments = [];         // 朋友圈时间线(服务端已按权限过滤, 最
 let momentImages = [];    // 发布器里已上传的图片
 let composeScope = 'all'; // all | exclude | include
 let composeIds = new Set(); // 发布器里勾选的好友 id
+let commentTarget = null;    // 正在评论哪条: { id, replyTo, replyToName }
 let peerReadAt = 0;       // 对方读到的时间戳: 我的消息 at <= peerReadAt 即「已读」
 const people = {};        // id -> { id, name, avatar } 资料缓存
 const renderedIds = new Set(); // 当前会话已渲染的消息 id, 防重复
@@ -723,6 +725,7 @@ function renderMessages() {
   const list = $('msgList');
   list.innerHTML = '';
   renderedIds.clear();
+  voiceDom.clear();
   const frag = document.createDocumentFragment();
   if (!messages.length) {
     const tip = document.createElement('div');
@@ -803,6 +806,7 @@ function renderMessage(m, isHistory = false, container = null) {
     durEl.className = 'v-dur';
     durEl.textContent = `${dur}″`;
     wrap.append(bubble, durEl);
+    if (m.url) voiceDom.set(m.url, { durEl, bubble });
 
     if (!mine && !isVoiceRead(m.id)) {
       const dot = document.createElement('i');
@@ -889,8 +893,50 @@ function fmtDur(sec) {
  * 服务端已修(按文件头给类型 + 支持 Range), 这里再把音频取成 blob 用真实类型播放, 双保险。
  * 预取放在渲染时做, 点击那一刻就能同步 play(), 不丢用户手势。
  */
-const voiceBlobCache = new Map(); // url -> { url(blob), at }
+const voiceBlobCache = new Map(); // url -> { url(blob), blob, at }
 let voicePrewarmRunning = 0;
+const voiceMeasured = new Set(); // 已量过真实时长的语音 url
+const voiceDom = new Map();      // url -> { durEl, bubble } 当前渲染在页面上的语音条
+
+// 量出这段音频「真正」有多长。
+// iOS 的 MediaRecorder 产出的 mp4/fMP4, 容器里的时长元数据经常不可信(偏大数倍甚至回绕),
+// 播放正常但读出来的 duration 是错的。解码后的采样数才是准的, 所以统一解码量一次。
+// 解不了(比如 iOS 解不了 webm/opus)就返回 0, 由调用方退回别的依据。
+async function measureAudioSeconds(blob) {
+  if (!blob || !blob.size || blob.size > 6 * 1024 * 1024) return 0;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return 0;
+  let ctx = null;
+  try {
+    ctx = new AC();
+    const ab = await blob.arrayBuffer();
+    const buf = await Promise.race([
+      // 用回调形式, 兼容老版本 Safari(它的 decodeAudioData 不返回 Promise)
+      new Promise((res, rej) => ctx.decodeAudioData(ab, res, rej)),
+      new Promise((_, rej) => setTimeout(() => rej(new Error('timeout')), 2500)),
+    ]);
+    const d = buf && buf.duration;
+    return Number.isFinite(d) && d > 0.15 && d < 3600 ? d : 0;
+  } catch {
+    return 0;
+  } finally {
+    try { if (ctx) ctx.close(); } catch { /* 忽略 */ }
+  }
+}
+
+// 拿到真实时长后纠正本地消息与已渲染的气泡
+function applyVoiceDur(m, sec) {
+  const real = Math.max(1, Math.round(sec));
+  const declared = Number(m.duration) || 0;
+  voiceMeasured.add(m.url);
+  if (declared && Math.abs(real - declared) < 1) return; // 本来就对, 不用动
+  m.duration = real; // 本地纠正: 之后重渲染、播放都用真实值
+  const dom = voiceDom.get(m.url);
+  if (!dom) return;
+  dom.durEl.textContent = `${real}″`;
+  dom.bubble.style.setProperty('--v-w', `${voiceWidth(real)}px`);
+  dom.bubble.setAttribute('aria-label', `语音 ${real} 秒`);
+}
 
 function mimeFromName(name) {
   const ext = (String(name).match(/\.[^.?#]+$/) || [''])[0].toLowerCase();
@@ -900,8 +946,8 @@ function mimeFromName(name) {
   }[ext] || '';
 }
 
-function rememberVoiceBlob(url, blobUrl) {
-  voiceBlobCache.set(url, { url: blobUrl, at: Date.now() });
+function rememberVoiceBlob(url, blobUrl, blob) {
+  voiceBlobCache.set(url, { url: blobUrl, blob, at: Date.now() });
   if (voiceBlobCache.size > 24) {
     const oldest = [...voiceBlobCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
     if (oldest) {
@@ -920,8 +966,9 @@ async function fetchVoiceBlobUrl(m) {
   const blob = await resp.blob();
   let type = blob.type;
   if (!type || type === 'application/octet-stream') type = mimeFromName(m.url) || m.mime || 'audio/mp4';
-  const url = URL.createObjectURL(type === blob.type ? blob : new Blob([blob], { type }));
-  rememberVoiceBlob(m.url, url);
+  const typed = type === blob.type ? blob : new Blob([blob], { type });
+  const url = URL.createObjectURL(typed);
+  rememberVoiceBlob(m.url, url, typed);
   return url;
 }
 
@@ -930,6 +977,13 @@ function prewarmVoice(m) {
   if (!m.url || voiceBlobCache.has(m.url) || voicePrewarmRunning >= 3) return;
   voicePrewarmRunning++;
   fetchVoiceBlobUrl(m)
+    .then(async () => {
+      // 顺手把真实时长量出来, 页面上的秒数就不用等点了播放才纠正
+      if (voiceMeasured.has(m.url)) return;
+      const hit = voiceBlobCache.get(m.url);
+      const real = await measureAudioSeconds(hit && hit.blob);
+      if (real > 0) applyVoiceDur(m, real);
+    })
     .catch(() => { /* 预取失败不影响点击时再试 */ })
     .finally(() => { voicePrewarmRunning--; });
 }
@@ -946,7 +1000,13 @@ function stopVoice() {
 
 function voiceTotal(vp) {
   const d = vp.audio.duration;
-  return Number.isFinite(d) && d > 0 ? d : (vp.dur || 0);
+  const base = Number(vp.dur) || 0;
+  if (Number.isFinite(d) && d > 0) {
+    if (!base) return d;
+    // 容器时长不可信: 明显比已知时长长就丢弃, 进度条和倒计时都以已知时长为准
+    if (d <= base * 1.3 + 1) return d;
+  }
+  return base || 1;
 }
 
 function paintVoice(vp, cur) {
@@ -995,6 +1055,14 @@ function startVoice(bubble, m) {
   audio.onended = () => {
     bubble.classList.remove('playing');
     bubble.style.setProperty('--p', '0');
+    // 实际播到哪儿, 这段语音就多长 —— 拿它再校正一次
+    const played = audio.currentTime;
+    if (Number.isFinite(played) && played > 0.3 && Math.abs(played - vp.dur) >= 1) {
+      vp.dur = Math.max(1, Math.round(played));
+      m.duration = vp.dur;
+      bubble.style.setProperty('--v-w', `${voiceWidth(vp.dur)}px`);
+      bubble.setAttribute('aria-label', `语音 ${vp.dur} 秒`);
+    }
     if (vp.durEl) vp.durEl.textContent = `${vp.dur}″`;
     if (voicePlayer === vp) voicePlayer = null;
   };
@@ -1451,10 +1519,13 @@ function stopRecording(sendIt = true) {
     if (!type) type = declared;
     const ext = /mp4|aac|m4a/.test(type) ? '.m4a' : /ogg/.test(type) ? '.ogg' : '.webm';
     const file = new File([blob], `voice${ext}`, { type });
+    // 墙钟时间只是「按了多久」, iOS 可能把结尾丢掉一部分, 所以以解码出的真实长度为准
+    const real = await measureAudioSeconds(blob);
+    const sendDur = real > 0 ? Math.min(dur, Math.max(1, Math.round(real))) : dur;
     toast('发送中…');
     try {
       const url = await uploadFile(file);
-      send({ type: 'file', to: peer.id, kind: 'voice', name: file.name, url, mime: type, duration: dur });
+      send({ type: 'file', to: peer.id, kind: 'voice', name: file.name, url, mime: type, duration: sendDur });
     } catch {
       toast('语音上传失败，请重试');
     }
@@ -2837,6 +2908,7 @@ function openMoments() {
   send({ type: 'momentsOpen' }); // 每次进来都重新拉一遍, 权限/好友关系变了也能对上
 }
 function closeMoments() {
+  closeCommentBar();
   $('momentsView').classList.add('hidden');
 }
 $('momentsEntry').onclick = openMoments;
@@ -2931,6 +3003,77 @@ function renderMoments() {
       foot.appendChild(del);
     }
 
+    // 微信式: 点赞和评论收在同一个浅色块里, 谁赞了、谁说了什么一目了然
+    const comments = mo.comments || [];
+    if ((mo.likes && mo.likes.length) || comments.length) {
+      const social = document.createElement('div');
+      social.className = 'moment-social';
+
+      if (mo.likes && mo.likes.length) {
+        const likeRow = document.createElement('div');
+        likeRow.className = 'moment-like-row';
+        likeRow.innerHTML = `<span class="lk-ico">${ICON.heart}</span>`;
+        const names = document.createElement('span');
+        names.className = 'lk-names';
+        names.textContent = mo.likes.map((id) => nameOf(id, '好友')).join('、');
+        likeRow.appendChild(names);
+        social.appendChild(likeRow);
+      }
+
+      for (const c of comments) {
+        const row = document.createElement('div');
+        row.className = 'moment-comment';
+        const who = document.createElement('b');
+        who.textContent = c.authorName || nameOf(c.author);
+        row.appendChild(who);
+        if (c.replyTo) {
+          const rp = document.createElement('span');
+          rp.className = 'rp-word';
+          rp.textContent = ' 回复 ';
+          const to = document.createElement('b');
+          to.textContent = c.replyToName || nameOf(c.replyTo);
+          row.append(rp, to);
+        }
+        row.appendChild(document.createTextNode('：' + c.text));
+
+        // 点评论 = 回复这个人; 自己的评论(或自己是动态作者)可以删
+        const canDel = !!(me && (c.author === me.id || mo.author === me.id));
+        row.onclick = () => {
+          if (me && c.author === me.id) return; // 自己的评论不回复, 免得误触
+          openCommentBar(mo.id, c.author, c.authorName || nameOf(c.author));
+        };
+        if (canDel) {
+          const del = document.createElement('button');
+          del.type = 'button';
+          del.className = 'moment-comment-del';
+          del.textContent = '删除';
+          let armed = false;
+          del.onclick = (e) => {
+            e.stopPropagation();
+            if (!armed) {
+              armed = true;
+              del.textContent = '确认';
+              del.classList.add('armed');
+              setTimeout(() => { armed = false; del.textContent = '删除'; del.classList.remove('armed'); }, 3000);
+              return;
+            }
+            send({ type: 'momentCommentDelete', id: mo.id, commentId: c.id });
+          };
+          row.appendChild(del);
+        }
+        social.appendChild(row);
+      }
+      main.appendChild(social);
+    }
+
+    const cmtBtn = document.createElement('button');
+    cmtBtn.type = 'button';
+    cmtBtn.className = 'moment-cmt-btn';
+    cmtBtn.innerHTML = `<span class="cmt-ico">${ICON.comment}</span><span class="cmt-count"></span>`;
+    cmtBtn.querySelector('.cmt-count').textContent = comments.length ? String(comments.length) : '评论';
+    cmtBtn.onclick = () => openCommentBar(mo.id, '', '');
+    foot.appendChild(cmtBtn);
+
     const likeBtn = document.createElement('button');
     likeBtn.type = 'button';
     likeBtn.className = 'moment-like' + (liked ? ' on' : '');
@@ -2949,6 +3092,45 @@ function renderMoments() {
     list.appendChild(card);
   }
 }
+
+// ---------- 评论输入条 ----------
+function openCommentBar(momentId, replyTo = '', replyToName = '') {
+  commentTarget = { id: momentId, replyTo, replyToName };
+  const input = $('momentCommentInput');
+  input.value = '';
+  input.placeholder = replyToName ? `回复 ${replyToName}` : '评论';
+  $('momentCommentBar').classList.remove('hidden');
+  setTimeout(() => input.focus(), 60);
+}
+
+function closeCommentBar() {
+  commentTarget = null;
+  $('momentCommentBar').classList.add('hidden');
+  $('momentCommentInput').blur();
+}
+
+function submitComment() {
+  if (!commentTarget) return;
+  const text = $('momentCommentInput').value.trim();
+  if (!text) return toast('说点什么吧');
+  const ok = send({
+    type: 'momentComment',
+    id: commentTarget.id,
+    text,
+    replyTo: commentTarget.replyTo || '',
+  });
+  if (!ok) return;
+  closeCommentBar();
+}
+
+$('momentCommentSend').onclick = submitComment;
+$('momentCommentInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.isComposing) { e.preventDefault(); submitComment(); }
+  if (e.key === 'Escape') closeCommentBar();
+});
+$('momentCommentBar').addEventListener('click', (e) => {
+  if (e.target === $('momentCommentBar')) closeCommentBar();
+});
 
 // ---------- 发布器 ----------
 function openCompose() {
