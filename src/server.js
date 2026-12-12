@@ -21,7 +21,7 @@ const FILES_DIR = process.env.FILES_DIR || path.join(__dirname, '..', 'data', 'f
 const MAX_MSG = 5 * 1024 * 1024; // 单条消息 5MB 上限
 const MAX_UPLOAD = 10 * 1024 * 1024; // 上传上限 10MB
 const MAX_CONV_HISTORY = 300; // 每个会话保留最近 300 条
-const MAX_MOMENTS = 100; // 每个会话保留最近 100 条动态
+const MAX_MOMENTS = 300; // 朋友圈时间线保留最近 300 条
 const MAX_FRIENDS = 200;
 
 // 规范访问地址: 手机端必须走 HTTPS 才能开通知 / 拍照 / 后台推送。
@@ -42,9 +42,10 @@ function isCanonical(req) {
 // ---------- 持久化 ----------
 // users: userId -> { id, name, avatar, createdAt, lastSeen, friends[], incoming[], outgoing[], unread{} }
 // keys:  sha256(设备 token) -> userId
-// convs: "小id_大id" -> { messages[], moments[] }
+// convs: "小id_大id" -> { messages[], read{}, moments[] (旧版按会话隔离的动态, 已迁移不再使用) }
+// moments: 全局朋友圈时间线 -> { id, author, authorName, text, images[], at, likes[], scope, allow[], deny[] }
 // rooms: 旧版房间数据, 只保留不再使用(迁移时原样留在存档里, 不销毁)
-const store = { users: {}, keys: {}, convs: {}, rooms: {} };
+const store = { users: {}, keys: {}, convs: {}, rooms: {}, moments: [] };
 
 try {
   if (fs.existsSync(DATA_FILE)) {
@@ -54,12 +55,44 @@ try {
     store.keys = store.keys || {};
     store.convs = store.convs || {};
     store.rooms = store.rooms || {};
+    store.moments = Array.isArray(store.moments) ? store.moments : [];
     const legacyRooms = Object.keys(store.rooms).length;
     console.log(`[store] 已恢复 ${Object.keys(store.users).length} 个用户 / ${Object.keys(store.convs).length} 个会话` +
       (legacyRooms ? ` (另有 ${legacyRooms} 个旧版房间数据, 已保留但不再使用)` : ''));
   }
 } catch (e) {
   console.error('[store] 存档损坏, 从空白开始:', e.message);
+}
+
+// 旧版「动态」按会话隔离存在 convs[k].moments, 只有会话双方能看到。
+// 迁移到全局时间线时把可见范围固定为「只给原会话里的另一个人看」, 既不丢数据也不会突然对别人公开。
+// (真正的迁移函数 migrateLegacyMoments 定义在 markDirty 之后, 避免 TDZ)
+function migrateLegacyMoments() {
+  let moved = 0;
+  for (const [k, c] of Object.entries(store.convs)) {
+    if (!c || !Array.isArray(c.moments) || !c.moments.length) continue;
+    const [a, b] = k.split('_');
+    for (const mo of c.moments) {
+      if (!mo || !mo.id || store.moments.some((x) => x.id === mo.id)) continue;
+      store.moments.push({
+        id: mo.id,
+        author: mo.author,
+        authorName: mo.authorName || '',
+        text: mo.text || '',
+        images: Array.isArray(mo.images) ? mo.images : [],
+        at: mo.at || Date.now(),
+        likes: Array.isArray(mo.likes) ? mo.likes : [],
+        scope: 'include',
+        allow: [a, b].filter((id) => id && id !== mo.author),
+        deny: [],
+      });
+      moved++;
+    }
+  }
+  if (moved) {
+    console.log(`[store] 已迁移 ${moved} 条旧版动态到朋友圈(可见范围保持原样)`);
+    markDirty();
+  }
 }
 
 let saveTimer = null;
@@ -84,6 +117,50 @@ function flushSync() {
     fs.mkdirSync(path.dirname(DATA_FILE), { recursive: true });
     fs.writeFileSync(DATA_FILE, JSON.stringify(store), 'utf8');
   } catch (e) { console.error('[store] 保存失败:', e.message); }
+}
+
+migrateLegacyMoments();
+
+// ---------- 朋友圈: 可见性 ----------
+// 默认对所有好友可见; 发布时可选「不给谁看」(exclude) 或「只给谁看」(include)。
+const MOMENT_SCOPES = new Set(['all', 'include', 'exclude']);
+
+function canSeeMoment(m, viewerId) {
+  if (!m || !viewerId) return false;
+  if (m.author === viewerId) return true;
+  const author = store.users[m.author];
+  if (!author || !isFriend(author, viewerId)) return false; // 不是好友一律看不到
+  if (m.scope === 'include') return (m.allow || []).includes(viewerId);
+  if (m.scope === 'exclude') return !(m.deny || []).includes(viewerId);
+  return true;
+}
+
+// 下发前补上作者当前的昵称/头像(改名换头像后旧动态也要跟着变)
+function decorateMoment(m) {
+  const a = store.users[m.author];
+  return {
+    ...m,
+    authorName: a ? a.name : (m.authorName || '用户'),
+    authorAvatar: a ? (a.avatar || '') : '',
+  };
+}
+
+function momentsFeedFor(userId) {
+  return store.moments
+    .filter((m) => canSeeMoment(m, userId))
+    .slice(-MAX_MOMENTS)
+    .reverse()
+    .map(decorateMoment);
+}
+
+// 把一条动态的变更推给「作者本人 + 所有看得到它的人」
+function broadcastMoment(type, m, extra = {}) {
+  const author = store.users[m.author];
+  const targets = new Set([m.author, ...((author && author.friends) || [])]);
+  for (const uid of targets) {
+    if (uid !== m.author && !canSeeMoment(m, uid)) continue;
+    deliver(uid, type, { ...extra, moment: decorateMoment(m) });
+  }
 }
 
 // ---------- HTTP 服务 ----------
@@ -686,7 +763,6 @@ function handle(ws, msg) {
         lastSeen: peerUser.lastSeen || 0,
         peerReadAt,
         messages: c.messages.slice(-200),
-        moments: c.moments.slice(-50),
       });
       // 未读清零同步给本人的其它设备(手机/电脑)
       deliver(me.id, 'unreadCleared', { peerId });
@@ -815,36 +891,75 @@ function handle(ws, msg) {
       break;
     }
 
-    // ---- 动态(按会话隔离, 只有彼此可见) ----
-    case 'moment': {
-      const to = msg.to;
-      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+    // ---- 朋友圈(全局时间线, 好友关系 + 发布权限双重过滤) ----
+    case 'momentsOpen': {
+      send(ws, 'momentsFeed', { moments: momentsFeedFor(me.id) });
+      break;
+    }
+
+    case 'momentPost': {
       const text = clip(msg.text, 1000);
-      const images = Array.isArray(msg.images)
-        ? msg.images.filter(validUrl).slice(0, 4)
-        : [];
-      if (!text && images.length === 0) return;
-      const m = { id: uuidv4(), author: me.id, authorName: me.name, text, images, at: Date.now(), likes: [] };
-      const c = convOf(me.id, to, true);
-      c.moments.push(m);
-      if (c.moments.length > MAX_MOMENTS) c.moments.splice(0, c.moments.length - MAX_MOMENTS);
+      const images = Array.isArray(msg.images) ? msg.images.filter(validUrl).slice(0, 9) : [];
+      if (!text && images.length === 0) return send(ws, 'error', { error: '写点内容或加张图吧' });
+      const scope = MOMENT_SCOPES.has(msg.scope) ? msg.scope : 'all';
+      const pickFriends = (v) => (Array.isArray(v) ? v : [])
+        .filter((id) => validId(id) && isFriend(me, id))
+        .slice(0, MAX_FRIENDS);
+      const allow = scope === 'include' ? pickFriends(msg.allow) : [];
+      const deny = scope === 'exclude' ? pickFriends(msg.deny) : [];
+      if (scope === 'include' && !allow.length) return send(ws, 'error', { error: '「只给谁看」至少要选一位好友' });
+
+      const m = {
+        id: uuidv4(),
+        author: me.id,
+        authorName: me.name,
+        text,
+        images,
+        at: Date.now(),
+        likes: [],
+        scope,
+        allow,
+        deny,
+      };
+      store.moments.push(m);
+      if (store.moments.length > MAX_MOMENTS) store.moments.splice(0, store.moments.length - MAX_MOMENTS);
       markDirty();
-      deliver(to, 'moment', { peerId: me.id, moment: m });
-      send(ws, 'moment', { peerId: to, moment: m });
+      broadcastMoment('momentNew', m);
+
+      // 看得见的人如果不在前台, 用系统推送提醒一下
+      for (const fid of me.friends || []) {
+        const u = store.users[fid];
+        if (!u || !canSeeMoment(m, fid) || !shouldPush(fid)) continue;
+        sendPush(u, {
+          type: 'moment',
+          title: `${me.name} 发布了朋友圈`,
+          body: text ? text.slice(0, 60) : '[图片]',
+          tag: `lc-moment-${m.id}`,
+          at: m.at,
+          ttl: 43200,
+        }).catch(() => {});
+      }
       break;
     }
 
     case 'momentLike': {
-      const to = msg.to;
-      if (!validId(to) || !isFriend(me, to)) return;
-      const c = store.convs[convKey(me.id, to)];
-      const moment = c && c.moments && c.moments.find((x) => x.id === msg.id);
-      if (!moment) return;
-      const i = moment.likes.indexOf(me.id);
-      if (i >= 0) moment.likes.splice(i, 1); else moment.likes.push(me.id);
+      const m = store.moments.find((x) => x.id === msg.id);
+      if (!m || !canSeeMoment(m, me.id)) return;
+      const i = m.likes.indexOf(me.id);
+      if (i >= 0) m.likes.splice(i, 1); else m.likes.push(me.id);
       markDirty();
-      deliver(to, 'momentUpdate', { peerId: me.id, id: moment.id, likes: moment.likes });
-      send(ws, 'momentUpdate', { peerId: to, id: moment.id, likes: moment.likes });
+      broadcastMoment('momentUpdate', m);
+      break;
+    }
+
+    case 'momentDelete': {
+      const i = store.moments.findIndex((x) => x.id === msg.id);
+      if (i < 0) return;
+      const m = store.moments[i];
+      if (m.author !== me.id) return send(ws, 'error', { error: '只能删除自己发布的内容' });
+      store.moments.splice(i, 1);
+      markDirty();
+      broadcastMoment('momentRemoved', m, { id: m.id });
       break;
     }
 

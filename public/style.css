@@ -206,7 +206,7 @@ svg {
 /* ================= 非安全上下文提示条 ================= */
 .secure-bar {
   position: fixed;
-  top: 0;
+  top: var(--vvtop, 0px);
   left: 0;
   right: 0;
   z-index: 120;
@@ -232,7 +232,11 @@ svg {
 
 /* ================= 登录页 ================= */
 .lobby {
-  height: 100%;
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--vvtop, 0px);
+  height: var(--vvh, 100%);
   max-width: var(--shell-w);
   margin: 0 auto;
   padding: calc(24px + var(--safe-top)) 20px calc(24px + var(--safe-bottom));
@@ -348,7 +352,11 @@ svg {
 
 /* ================= 主界面 / 视图 ================= */
 .app {
-  height: 100%;
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--vvtop, 0px);
+  height: var(--vvh, 100%);
   max-width: var(--shell-w);
   margin: 0 auto;
   display: flex;
@@ -1247,7 +1255,10 @@ svg {
 /* ================= 录音浮层 ================= */
 .rec-overlay {
   position: fixed;
-  inset: 0;
+  left: 0;
+  right: 0;
+  top: var(--vvtop, 0px);
+  height: var(--vvh, 100%);
   z-index: 88;
   display: grid;
   place-items: center;
@@ -1319,119 +1330,126 @@ svg {
   opacity: 1;
 }
 
-/* ================= 动态 ================= */
+/* ================= 朋友圈 ================= */
+.moments-page {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: var(--vvtop, 0px);
+  height: var(--vvh, 100%);
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  background: var(--bg);
+  animation: pageIn 0.24s var(--ease) both;
+}
+
+/* 整页铺满, 内容仍然收在版心里(宽屏/iPad 上不会被拉得太散) */
+.moments-page > .topbar,
+.moments-page > .moments {
+  width: 100%;
+  max-width: var(--shell-w);
+  margin: 0 auto;
+}
+
+.topbar-title {
+  flex: 1;
+  min-width: 0;
+  text-align: center;
+  font-size: 16px;
+  font-weight: 600;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.topbar-spacer {
+  flex: 0 0 auto;
+  width: 32px;
+}
+
 .moments {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
   -webkit-overflow-scrolling: touch;
   overscroll-behavior: contain;
-  padding: 12px 14px calc(20px + var(--safe-bottom));
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  animation: fadeIn 0.2s var(--ease);
+  padding-bottom: calc(28px + var(--safe-bottom));
 }
 
-.moment-compose {
-  padding: 12px;
-  border-radius: var(--r-md);
-  background: var(--surface);
-  border: 1px solid var(--line);
-}
-
-.moment-text {
-  width: 100%;
-  background: none;
-  resize: none;
-  font-size: 14.5px;
-  line-height: 1.6;
-  padding: 0;
-}
-
-.moment-text::placeholder {
-  color: var(--ink-4);
-}
-
-.moment-pics {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-  margin-top: 10px;
-}
-
-.pic-x {
+/* 顶部封面 + 自己的头像昵称 */
+.moments-hero {
   position: relative;
-  width: 62px;
-  height: 62px;
-  border-radius: var(--r-sm);
-  overflow: hidden;
-  cursor: pointer;
-  animation: popIn 0.24s var(--spring) both;
+  margin-bottom: 26px;
 }
 
-.pic-x img {
-  width: 100%;
-  height: 100%;
-  object-fit: cover;
+.moments-cover {
+  height: 176px;
+  background: linear-gradient(160deg, #f6ded4 0%, #eccabb 52%, #dfb3a2 100%);
 }
 
-.pic-x::after {
-  content: '×';
+.moments-me {
   position: absolute;
-  top: 2px;
-  right: 5px;
-  color: #fff;
-  font-size: 14px;
-  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+  right: 16px;
+  bottom: -20px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
 }
 
-.moment-actions {
-  display: flex;
-  justify-content: flex-end;
-  gap: 8px;
-  margin-top: 12px;
+.moments-me-name {
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+  text-shadow: 0 1px 8px rgba(31, 26, 23, 0.45);
+  transform: translateY(-16px);
+}
+
+.moments-me-avatar {
+  width: 60px;
+  height: 60px;
+  border-radius: 50%;
+  border: 2px solid var(--surface);
+  box-shadow: var(--shadow-sm);
 }
 
 .moment-list {
-  display: grid;
-  gap: 10px;
-}
-
-.moment-card {
-  padding: 14px;
-  border-radius: var(--r-md);
+  display: block;
   background: var(--surface);
-  border: 1px solid var(--line);
-  animation: riseIn 0.3s var(--ease) both;
+  border-top: 1px solid var(--line);
 }
 
-.moment-head {
+/* 一条动态: 头像在左, 内容在右, 用发丝线分隔(不做成卡片) */
+.moment-card {
   display: flex;
-  align-items: center;
-  gap: 10px;
+  gap: 11px;
+  padding: 16px 14px 14px;
+  border-bottom: 1px solid var(--line);
+  animation: riseIn 0.28s var(--ease) both;
 }
 
-.moment-head .avatar {
-  width: 36px;
-  height: 36px;
+.moment-card .avatar {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+}
+
+.moment-main {
+  flex: 1;
+  min-width: 0;
 }
 
 .moment-author {
-  font-size: 13.5px;
+  font-size: 14px;
   font-weight: 600;
-}
-
-.moment-time {
-  font-size: 11px;
-  color: var(--ink-4);
-  margin-top: 1px;
+  line-height: 1.35;
 }
 
 .moment-text-body {
-  margin-top: 10px;
-  font-size: 14px;
-  line-height: 1.65;
+  margin-top: 5px;
+  font-size: 14.5px;
+  line-height: 1.62;
   white-space: pre-wrap;
   word-break: break-word;
   user-select: text;
@@ -1441,23 +1459,72 @@ svg {
 .moment-grid {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 5px;
-  margin-top: 10px;
+  gap: 4px;
+  margin-top: 8px;
+  max-width: 300px;
+}
+
+.moment-grid.two {
+  grid-template-columns: repeat(2, 1fr);
+  max-width: 200px;
+}
+
+.moment-grid.one {
+  grid-template-columns: minmax(0, 68%);
 }
 
 .moment-grid img {
   width: 100%;
   aspect-ratio: 1;
   object-fit: cover;
-  border-radius: var(--r-xs);
+  border-radius: 4px;
+  background: var(--surface-2);
   cursor: zoom-in;
 }
 
+.moment-foot {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 9px;
+}
+
+.moment-time {
+  font-size: 11.5px;
+  color: var(--ink-4);
+}
+
+.moment-scope {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  font-size: 11px;
+  color: var(--ink-3);
+}
+
+.moment-scope svg {
+  width: 11px;
+  height: 11px;
+}
+
+.moment-del {
+  font-size: 11.5px;
+  color: var(--ink-3);
+  padding: 2px 4px;
+  border-radius: 6px;
+  transition: color var(--fast), background var(--fast);
+}
+
+.moment-del:active {
+  color: var(--danger);
+  background: var(--surface-2);
+}
+
 .moment-like {
+  margin-left: auto;
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  margin-top: 12px;
   padding: 4px 10px;
   border-radius: var(--r-pill);
   background: var(--surface-2);
@@ -1497,6 +1564,206 @@ svg {
 
 .moment-like .like-count {
   font-variant-numeric: tabular-nums;
+}
+
+/* ---------- 发布器 ---------- */
+.compose-card {
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.compose-body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 6px 16px calc(16px + var(--safe-bottom));
+}
+
+.btn-text {
+  font-size: 14px;
+  color: var(--ink-2);
+  padding: 6px 4px;
+  min-width: 44px;
+  text-align: left;
+}
+
+.moment-text {
+  width: 100%;
+  min-height: 84px;
+  background: none;
+  resize: none;
+  font-size: 15px;
+  line-height: 1.6;
+  padding: 6px 0 0;
+}
+
+.moment-text::placeholder {
+  color: var(--ink-4);
+}
+
+.moment-pics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 8px;
+}
+
+.pic-x,
+.compose-add {
+  position: relative;
+  width: 70px;
+  height: 70px;
+  border-radius: 6px;
+  overflow: hidden;
+}
+
+.pic-x {
+  cursor: pointer;
+  animation: popIn 0.24s var(--spring) both;
+}
+
+.pic-x img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.pic-x::after {
+  content: '×';
+  position: absolute;
+  top: 1px;
+  right: 5px;
+  color: #fff;
+  font-size: 14px;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+
+.compose-add {
+  display: grid;
+  place-items: center;
+  background: var(--surface-2);
+  color: var(--ink-3);
+  transition: background var(--fast);
+}
+
+.compose-add:active {
+  background: var(--surface-3);
+}
+
+.compose-add svg {
+  width: 20px;
+  height: 20px;
+}
+
+/* 谁可以看 */
+.perm {
+  margin-top: 16px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.perm-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.perm-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink-2);
+}
+
+.perm-seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--r-pill);
+  background: var(--surface-2);
+}
+
+.perm-seg button {
+  padding: 5px 11px;
+  border-radius: var(--r-pill);
+  font-size: 12.5px;
+  color: var(--ink-2);
+  transition: background var(--fast), color var(--fast);
+}
+
+.perm-seg button.on {
+  background: var(--surface);
+  color: var(--ink-1);
+  box-shadow: var(--shadow-xs);
+}
+
+.perm-picker {
+  margin-top: 10px;
+  display: grid;
+  gap: 2px;
+  max-height: 196px;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.perm-friend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 7px 8px;
+  border-radius: var(--r-sm);
+  text-align: left;
+  transition: background var(--fast);
+}
+
+.perm-friend:active {
+  background: var(--surface-2);
+}
+
+.perm-friend .avatar {
+  width: 32px;
+  height: 32px;
+  flex: 0 0 auto;
+}
+
+.perm-friend .nm {
+  flex: 1;
+  min-width: 0;
+  font-size: 14px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.perm-check {
+  flex: 0 0 auto;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  border: 1.5px solid var(--line-2);
+  display: grid;
+  place-items: center;
+  color: transparent;
+  transition: background var(--fast), border-color var(--fast), color var(--fast);
+}
+
+.perm-check svg {
+  width: 12px;
+  height: 12px;
+}
+
+.perm-friend.on .perm-check {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.perm-summary {
+  margin-top: 10px;
+  font-size: 12px;
+  color: var(--ink-3);
 }
 
 /* ================= 按钮小组件 ================= */
@@ -1615,7 +1882,10 @@ svg {
 /* ================= 面板(设置 / 裁剪 / 操作) ================= */
 .sheet-overlay {
   position: fixed;
-  inset: 0;
+  left: 0;
+  right: 0;
+  top: var(--vvtop, 0px);
+  height: var(--vvh, 100%);
   z-index: 80;
   display: grid;
   place-items: center;
@@ -1792,77 +2062,13 @@ svg {
   color: var(--ink-2);
 }
 
-/* 聊天操作面板 */
-.action-sheet {
-  max-width: 360px;
-  padding: 14px;
-}
-
-.action-title {
-  padding: 2px 6px 10px;
-  font-size: 12px;
-  color: var(--ink-3);
-}
-
-.action-row {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  width: 100%;
-  text-align: left;
-  padding: 12px;
-  border-radius: var(--r-md);
-  transition: background var(--fast), transform var(--fast);
-}
-
-.action-row:active {
-  background: var(--surface-2);
-  transform: scale(0.99);
-}
-
-.action-ico {
-  width: 40px;
-  height: 40px;
-  flex: 0 0 auto;
-  border-radius: 12px;
-  background: var(--surface-2);
-  color: var(--ink-1);
-  display: grid;
-  place-items: center;
-}
-
-.action-ico svg {
-  width: 19px;
-  height: 19px;
-}
-
-.action-text {
-  display: grid;
-  gap: 1px;
-  min-width: 0;
-}
-
-.action-text b {
-  font-size: 14.5px;
-  font-weight: 600;
-}
-
-.action-text i {
-  font-style: normal;
-  font-size: 12px;
-  color: var(--ink-3);
-}
-
-.action-cancel {
-  width: 100%;
-  height: 40px;
-  margin-top: 8px;
-}
-
 /* ================= 图片预览 ================= */
 .img-preview {
   position: fixed;
-  inset: 0;
+  left: 0;
+  right: 0;
+  top: var(--vvtop, 0px);
+  height: var(--vvh, 100%);
   z-index: 95;
   display: grid;
   place-items: center;
@@ -1882,7 +2088,7 @@ svg {
 /* ================= 站内通知横幅 ================= */
 .banner {
   position: fixed;
-  top: calc(10px + var(--safe-top));
+  top: calc(10px + var(--safe-top) + var(--vvtop, 0px));
   left: 50%;
   z-index: 85;
   width: min(92%, 440px);
@@ -1942,7 +2148,7 @@ svg {
 .toast {
   position: fixed;
   left: 50%;
-  bottom: calc(32px + var(--safe-bottom));
+  bottom: calc(32px + var(--safe-bottom) + var(--kb, 0px));
   z-index: 100;
   transform: translate(-50%, 12px);
   max-width: 84%;
@@ -2037,7 +2243,10 @@ svg {
 /* ================= 通话界面 ================= */
 .call-screen {
   position: fixed;
-  inset: 0;
+  left: 0;
+  right: 0;
+  top: var(--vvtop, 0px);
+  height: var(--vvh, 100%);
   z-index: 90;
   display: flex;
   align-items: stretch;
@@ -2418,6 +2627,17 @@ svg {
   }
 }
 
+@keyframes pageIn {
+  from {
+    opacity: 0;
+    transform: translateX(14px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
 @keyframes sheetIn {
   from {
     opacity: 0;
@@ -2575,7 +2795,8 @@ svg {
     border-right: 1px solid var(--line);
   }
 
-  .back {
+  /* 宽屏下聊天页不需要返回(好友栏常驻), 但朋友圈这种独立页面仍然要 */
+  #chatView .back {
     display: none;
   }
 

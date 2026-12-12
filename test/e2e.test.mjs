@@ -267,22 +267,107 @@ test('通话: invite / signal / answer 定向投递, 不会漏给第三方', asy
   a.close(); b.close(); c.close();
 });
 
-test('动态: 发布 / 点赞 在会话内双向同步', async () => {
+// 让 a、b 互加好友
+async function befriend(a, b, wa, wb) {
+  a.send({ type: 'friendRequest', toId: wb.me.id });
+  await b.waitFor('friendRequest', (m) => m.from.id === wa.me.id);
+  b.send({ type: 'friendAccept', fromId: wa.me.id });
+  await a.waitFor('friendAdded', (m) => m.user.id === wb.me.id);
+}
+
+test('朋友圈: 默认全部好友可见, 点赞与删除同步', async () => {
   const a = new Client('A');
   const b = new Client('B');
-  const wa = await a.connect(token('alpha'), '小A');
-  const wb = await b.connect(token('beta'), '小B');
+  const wa = await a.connect(token('mom-a'), '小满');
+  const wb = await b.connect(token('mom-b'), '阿眠');
+  await befriend(a, b, wa, wb);
 
-  a.send({ type: 'moment', to: wb.me.id, text: '今天的月亮很好', images: [] });
-  const mo = await b.waitFor('moment', (m) => m.moment?.text === '今天的月亮很好');
+  a.send({ type: 'momentPost', text: '今天的月亮很好', images: [], scope: 'all' });
+  const mo = await b.waitFor('momentNew', (m) => m.moment?.text === '今天的月亮很好');
   assert.equal(mo.moment.author, wa.me.id);
-  assert.equal(mo.moment.authorName, '小A');
+  assert.equal(mo.moment.authorName, '小满');
+  assert.equal(mo.moment.scope, 'all');
+  assert.deepEqual(mo.moment.likes, []);
 
-  b.send({ type: 'momentLike', to: wa.me.id, id: mo.moment.id });
-  const upd = await a.waitFor('momentUpdate', (m) => m.id === mo.moment.id);
-  assert.deepEqual(upd.likes, [wb.me.id]);
+  // 作者本人的其它设备也要收到
+  const mine = await a.waitFor('momentNew', (m) => m.moment?.id === mo.moment.id);
+  assert.ok(mine, '作者本人应收到 momentNew');
+
+  b.send({ type: 'momentLike', id: mo.moment.id });
+  const upd = await a.waitFor('momentUpdate', (m) => m.moment?.id === mo.moment.id);
+  assert.deepEqual(upd.moment.likes, [wb.me.id]);
+
+  b.clear();
+  b.send({ type: 'momentsOpen' });
+  const feed = await b.waitFor('momentsFeed');
+  assert.ok(feed.moments.some((x) => x.id === mo.moment.id), '好友应能在时间线里看到');
+
+  // 只能删自己的
+  b.clear();
+  b.send({ type: 'momentDelete', id: mo.moment.id });
+  const err = await b.waitFor('error');
+  assert.match(err.error, /自己/);
+
+  a.send({ type: 'momentDelete', id: mo.moment.id });
+  const rm = await b.waitFor('momentRemoved', (m) => (m.moment?.id || m.id) === mo.moment.id);
+  assert.ok(rm, '删除后好友应收到 momentRemoved');
 
   a.close(); b.close();
+});
+
+test('朋友圈: 不给谁看 / 只给谁看 / 非好友不可见', async () => {
+  const a = new Client('A');
+  const b = new Client('B');
+  const c = new Client('C');
+  const d = new Client('D');
+  const wa = await a.connect(token('perm-a'), '甲');
+  const wb = await b.connect(token('perm-b'), '乙');
+  const wc = await c.connect(token('perm-c'), '丙');
+  await d.connect(token('perm-d'), '丁'); // 丁 不是任何人的好友
+  await befriend(a, b, wa, wb);
+  await befriend(a, c, wa, wc);
+
+  // 1) 不给谁看: 屏蔽乙, 丙能看到, 乙看不到
+  a.send({ type: 'momentPost', text: '屏蔽乙', images: [], scope: 'exclude', deny: [wb.me.id] });
+  await c.waitFor('momentNew', (m) => m.moment?.text === '屏蔽乙');
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(b.msgs.filter((m) => m.type === 'momentNew' && m.moment?.text === '屏蔽乙').length, 0, '被屏蔽的好友不应收到');
+  assert.equal(d.msgs.filter((m) => m.type === 'momentNew').length, 0, '非好友不应收到');
+
+  b.clear();
+  b.send({ type: 'momentsOpen' });
+  const feedB = await b.waitFor('momentsFeed');
+  assert.ok(!feedB.moments.some((x) => x.text === '屏蔽乙'), '被屏蔽的好友在时间线里也看不到');
+
+  // 2) 只给谁看: 只给乙, 丙看不到
+  a.send({ type: 'momentPost', text: '只给乙', images: [], scope: 'include', allow: [wb.me.id] });
+  const m2 = await b.waitFor('momentNew', (m) => m.moment?.text === '只给乙');
+  assert.deepEqual(m2.moment.allow, [wb.me.id]);
+  await new Promise((r) => setTimeout(r, 250));
+  assert.equal(c.msgs.filter((m) => m.type === 'momentNew' && m.moment?.text === '只给乙').length, 0);
+
+  // 3) 作者自己永远看得到
+  a.clear();
+  a.send({ type: 'momentsOpen' });
+  const feedA = await a.waitFor('momentsFeed');
+  assert.ok(feedA.moments.some((x) => x.text === '屏蔽乙'));
+  assert.ok(feedA.moments.some((x) => x.text === '只给乙'));
+
+  // 4) 「只给谁看」一个都不选 → 拒绝
+  a.clear();
+  a.send({ type: 'momentPost', text: '空的', images: [], scope: 'include', allow: [] });
+  const err = await a.waitFor('error');
+  assert.match(err.error, /至少/);
+
+  // 5) 权限名单里的非好友 / 自己 / 非法 id 会被丢掉
+  a.send({ type: 'momentPost', text: '脏数据', images: [], scope: 'exclude', deny: [wb.me.id, wa.me.id, 'abc'] });
+  const m5 = await c.waitFor('momentNew', (m) => m.moment?.text === '脏数据');
+  assert.deepEqual(m5.moment.deny, [wb.me.id], '只保留真正的好友');
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(b.msgs.filter((m) => m.type === 'momentNew' && m.moment?.text === '脏数据').length, 0, '被屏蔽的乙收不到');
+  assert.equal(d.msgs.filter((m) => m.type === 'momentNew').length, 0, '非好友始终收不到');
+
+  a.close(); b.close(); c.close(); d.close();
 });
 
 test('输入提示: typing 定向转发', async () => {

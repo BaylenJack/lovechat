@@ -22,6 +22,8 @@ const $ = (id) => document.getElementById(id);
 const ICON = {
   file: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3.5H7.5A1.5 1.5 0 0 0 6 5v14a1.5 1.5 0 0 0 1.5 1.5h9A1.5 1.5 0 0 0 18 19V7.5z"/><path d="M14 3.5V7a1 1 0 0 0 1 1h3"/></svg>',
   heart: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20s-7.3-4.5-7.3-9.3A4.2 4.2 0 0 1 12 7.6a4.2 4.2 0 0 1 7.3 3.1C19.3 15.5 12 20 12 20z"/></svg>',
+  lock: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5.2" y="10.4" width="13.6" height="9.4" rx="2.2"/><path d="M8.4 10.4V8a3.6 3.6 0 0 1 7.2 0v2.4"/></svg>',
+  check: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12.6 9.6 17 19 7.6"/></svg>',
   // 语音条: 小喇叭 + 两道声波(播放时第二道会动)
   wave: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4.6 9.6h2.9l4.3-3.5v11.8l-4.3-3.5H4.6z" fill="currentColor" stroke="none"/><path class="w1" d="M15.4 9.3a3.8 3.8 0 0 1 0 5.4"/><path class="w2" d="M18.2 6.8a7.2 7.2 0 0 1 0 10.4"/></svg>',
 };
@@ -163,8 +165,10 @@ let requests = [];        // [{ id, name, avatar, at }]
 let peer = null;          // 当前会话对象 { id, name, avatar, online, lastSeen }
 let activePeerId = '';    // 当前打开的会话对象 id
 let messages = [];
-let moments = [];
-let momentImages = [];
+let moments = [];         // 朋友圈时间线(服务端已按权限过滤, 最新在前)
+let momentImages = [];    // 发布器里已上传的图片
+let composeScope = 'all'; // all | exclude | include
+let composeIds = new Set(); // 发布器里勾选的好友 id
 let peerReadAt = 0;       // 对方读到的时间戳: 我的消息 at <= peerReadAt 即「已读」
 const people = {};        // id -> { id, name, avatar } 资料缓存
 const renderedIds = new Set(); // 当前会话已渲染的消息 id, 防重复
@@ -330,12 +334,17 @@ function handle(m) {
       $('settingsId').textContent = me.id;
       paintAvatar($('myAvatar'), me.id, me.avatar);
       paintAvatar($('settingsAvatar'), me.id, me.avatar);
+      paintMomentsMe();
       applySocial(m);
       showView('friends');
       if (me.name) $('lobby').classList.add('hidden');
       $('app').classList.remove('hidden');
       // 重连后自动回到原会话(重新拉历史, 否则这段时间的消息会缺)
       if (activePeerId && friends.some((f) => f.id === activePeerId)) openChat(activePeerId);
+      if (window.__openMomentsAfterLogin) {
+        window.__openMomentsAfterLogin = false;
+        openMoments();
+      }
       break;
 
     case 'socialUpdate':
@@ -365,10 +374,8 @@ function handle(m) {
       people[peer.id] = { ...people[peer.id], ...peer };
       messages = m.messages || [];
       peerReadAt = m.peerReadAt || 0;
-      moments = (m.moments || []).slice().reverse(); // 服务端按时间正序, 界面按最新在上
       renderChatHeader();
       renderMessages();
-      renderMoments();
       refreshPeerStatus();
       break;
 
@@ -396,17 +403,36 @@ function handle(m) {
       }
       break;
 
-    case 'moment':
-      remember({ id: m.peerId, name: people[m.peerId]?.name });
-      if (m.peerId === activePeerId) {
-        moments.unshift(m.moment);
-        renderMoments();
-      }
+    // ---- 朋友圈 ----
+    case 'momentsFeed':
+      moments = m.moments || [];
+      renderMoments();
       break;
 
+    case 'momentNew': {
+      const mo = m.moment;
+      if (!mo) break;
+      if (!moments.some((x) => x.id === mo.id)) moments.unshift(mo);
+      renderMoments();
+      if (me && mo.author !== me.id && $('momentsView').classList.contains('hidden')) {
+        toast(`${mo.authorName || '好友'} 发布了朋友圈`);
+      }
+      break;
+    }
+
     case 'momentUpdate': {
-      const mo = moments.find((x) => x.id === m.id);
-      if (mo) { mo.likes = m.likes || []; renderMoments(); }
+      const mo = m.moment;
+      if (!mo) break;
+      const i = moments.findIndex((x) => x.id === mo.id);
+      if (i >= 0) moments[i] = mo; else moments.unshift(mo);
+      renderMoments();
+      break;
+    }
+
+    case 'momentRemoved': {
+      const id = (m.moment && m.moment.id) || m.id;
+      moments = moments.filter((x) => x.id !== id);
+      renderMoments();
       break;
     }
 
@@ -628,12 +654,10 @@ function openChat(peerId, opts = {}) {
   remember(peer);
   $('msgList').innerHTML = '';
   messages = [];
-  moments = [];
   peerReadAt = 0;
   renderedIds.clear();
   renderChatHeader();
   showView('chat');
-  showMoments(false);
   if (!opts.silent) send({ type: 'openChat', peerId });
   // 本地先清角标, 服务端确认后会整包下发
   if (f) { f.unread = 0; renderFriends(); updateTitleBadge(); }
@@ -1307,14 +1331,23 @@ async function startRecording() {
   recCancel = false;
   showRecOverlay();
 
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    recHolding = false;
+    hideRecOverlay();
+    return toast('需要用 https 地址打开才能录音');
+  }
+
   let stream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({ audio: audioConstraints() });
-  } catch {
+  } catch (e) {
     if (seq === recSeq) {
       recHolding = false;
       hideRecOverlay();
-      toast('无法访问麦克风');
+      const name = e && e.name;
+      if (name === 'NotAllowedError' || name === 'SecurityError') toast('没有麦克风权限，请到系统设置里允许');
+      else if (name === 'NotFoundError') toast('没有找到麦克风');
+      else toast('无法访问麦克风');
     }
     return;
   }
@@ -1322,15 +1355,40 @@ async function startRecording() {
   if (!recHolding || seq !== recSeq) { stream.getTracks().forEach((t) => t.stop()); return; }
 
   recStream = stream;
-  recChunks = [];
+  // 每个 recorder 持有自己的 chunk 数组。
+  // 关键: 最后一批 dataavailable 是在 stop() 之后才到的, 如果它往「模块级 recChunks」里推,
+  // 而 recChunks 已经在 stopRecording 里被换成新数组, 就会得到空 blob —— 表现就是
+  // 「语音一直发不出去, 反复提示没有声音」。所以这里用闭包里的数组, 不受外面重置影响。
+  const chunks = [];
+  recChunks = chunks;
   recStart = Date.now();
   // iOS Safari 不支持 webm, 优先挑它能录的容器
   const mime = ['audio/mp4', 'audio/webm;codecs=opus', 'audio/webm', 'audio/ogg']
     .find((t) => window.MediaRecorder && MediaRecorder.isTypeSupported(t)) || '';
-  try { mediaRecorder = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
-  catch { mediaRecorder = new MediaRecorder(stream); }
-  mediaRecorder.ondataavailable = (e) => { if (e.data && e.data.size > 0) recChunks.push(e.data); };
-  mediaRecorder.start();
+  let mr;
+  try { mr = new MediaRecorder(stream, mime ? { mimeType: mime } : undefined); }
+  catch {
+    try { mr = new MediaRecorder(stream); }
+    catch {
+      stream.getTracks().forEach((t) => t.stop());
+      recStream = null;
+      recHolding = false;
+      hideRecOverlay();
+      return toast('当前浏览器不支持录音');
+    }
+  }
+  mr.ondataavailable = (e) => { if (e.data && e.data.size > 0) chunks.push(e.data); };
+  mr.onerror = () => { if (isRecording) stopRecording(false); };
+  mediaRecorder = mr;
+  try { mr.start(); }
+  catch {
+    stream.getTracks().forEach((t) => t.stop());
+    recStream = null;
+    mediaRecorder = null;
+    recHolding = false;
+    hideRecOverlay();
+    return toast('录音启动失败，请重试');
+  }
   isRecording = true;
   startRecMeter(stream);
   tickRecTimer();
@@ -1368,22 +1426,29 @@ function stopRecording(sendIt = true) {
 
   const mr = mediaRecorder;
   const stream = recStream;
-  const chunks = recChunks;
+  const chunks = recChunks; // 闭包数组, 最后一批 dataavailable 仍会推进来
   const dur = Math.max(1, Math.round((Date.now() - recStart) / 1000));
   recStream = null;
   mediaRecorder = null;
   recChunks = [];
 
-  mr.onstop = async () => {
+  let finished = false;
+  let guard = null;
+  const finish = async () => {
+    if (finished) return;
+    finished = true;
+    if (guard) clearTimeout(guard);
     if (stream) stream.getTracks().forEach((t) => t.stop());
     hideRecOverlay();
     if (!sendIt || !peer) return;
-    const blob = new Blob(chunks, { type: mr.mimeType || 'audio/webm' });
-    if (!blob.size) return toast('没录到声音');
+    if (!chunks.length) return toast('没录到声音，请按住久一点再松开');
+    const declared = (mr.mimeType || 'audio/webm').split(';')[0];
+    const blob = new Blob(chunks, { type: declared });
+    if (!blob.size) return toast('没录到声音，请按住久一点再松开');
     // 真实容器优先看文件头, 其次看 MediaRecorder 声明
     let type = '';
     try { type = sniffAudioType(await blob.slice(0, 16).arrayBuffer()); } catch { /* 忽略 */ }
-    if (!type) type = (mr.mimeType || 'audio/webm').split(';')[0];
+    if (!type) type = declared;
     const ext = /mp4|aac|m4a/.test(type) ? '.m4a' : /ogg/.test(type) ? '.ogg' : '.webm';
     const file = new File([blob], `voice${ext}`, { type });
     toast('发送中…');
@@ -1391,10 +1456,17 @@ function stopRecording(sendIt = true) {
       const url = await uploadFile(file);
       send({ type: 'file', to: peer.id, kind: 'voice', name: file.name, url, mime: type, duration: dur });
     } catch {
-      toast('语音上传失败');
+      toast('语音上传失败，请重试');
     }
   };
-  try { mr.stop(); } catch { hideRecOverlay(); }
+
+  mr.onstop = finish;
+  // 兜底: 个别浏览器 stop() 之后不触发 onstop, 不能让浮层一直挂着
+  guard = setTimeout(finish, 1500);
+  try {
+    if (mr.state === 'inactive') finish();
+    else mr.stop();
+  } catch { finish(); }
 }
 
 // ================= 8. 通话 =================
@@ -1997,27 +2069,11 @@ $('voiceToggle').onclick = () => {
   applyVoiceMode(true);
 };
 
-// ---------- 聊天操作面板(通话 / 动态) ----------
-function openChatMenu() {
-  $('chatMenuTitle').textContent = peer ? peer.name : '操作';
-  $('chatMenuOverlay').classList.remove('hidden');
-}
-function closeChatMenu() {
-  $('chatMenuOverlay').classList.add('hidden');
-}
-$('chatMenuBtn').onclick = openChatMenu;
-$('chatMenuClose').onclick = closeChatMenu;
-$('chatMenuOverlay').addEventListener('click', (e) => {
-  if (e.target === $('chatMenuOverlay')) closeChatMenu();
-});
+// ---------- 语音通话: 入口在输入框旁的「+」面板里 ----------
 $('callBtn').onclick = () => {
-  closeChatMenu();
+  closePanels();
   unlockAudio();
   if (callState === 'idle') startCall();
-};
-$('momentsBtn').onclick = () => {
-  closeChatMenu();
-  showMoments($('momentsView').classList.contains('hidden'));
 };
 
 async function uploadFile(file) {
@@ -2558,6 +2614,11 @@ function pushWanted() {
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.addEventListener('message', (e) => {
     const d = e.data || {};
+    // 朋友圈推送点进来: 直接打开朋友圈页面
+    if (d.type === 'push-open' && d.kind === 'moment') {
+      if (me) openMoments();
+      return;
+    }
     if (d.type === 'push-open' && /^[1-9]\d{5}$/.test(d.peerId || '')) {
       if (friends.some((f) => f.id === d.peerId)) openChat(d.peerId);
       else {
@@ -2726,6 +2787,7 @@ $('avatarPicker').addEventListener('change', async (e) => {
     me.avatar = url;
     paintAvatar($('myAvatar'), me.id, url);
     paintAvatar($('settingsAvatar'), me.id, url);
+    paintMomentsMe();
     toast('头像已更新');
   } catch {
     toast('头像上传失败');
@@ -2759,42 +2821,70 @@ function applyBg() {
 }
 applyBg();
 
-// ---------- 动态 ----------
-function showMoments(show) {
-  $('momentsView').classList.toggle('hidden', !show);
-  $('msgList').classList.toggle('hidden', show);
-  $('inputbar').classList.toggle('hidden', show);
-  $('chatMenuBtn').classList.toggle('open', show);
-  if (show) renderMoments();
+// ---------- 朋友圈 ----------
+const momentsOpen = () => !$('momentsView').classList.contains('hidden');
+
+function paintMomentsMe() {
+  if (!me) return;
+  paintAvatar($('momentsMeAvatar'), me.id, me.avatar);
+  $('momentsMeName').textContent = me.name;
+}
+
+function openMoments() {
+  $('momentsView').classList.remove('hidden');
+  paintMomentsMe();
+  renderMoments();
+  send({ type: 'momentsOpen' }); // 每次进来都重新拉一遍, 权限/好友关系变了也能对上
+}
+function closeMoments() {
+  $('momentsView').classList.add('hidden');
+}
+$('momentsEntry').onclick = openMoments;
+$('momentsBack').onclick = closeMoments;
+
+// 自己的动态在卡片上标一下可见范围
+function scopeLabel(mo) {
+  const n = mo.scope === 'include' ? (mo.allow || []).length : (mo.deny || []).length;
+  if (!n) return '';
+  return mo.scope === 'include' ? `只给 ${n} 人看` : `不给 ${n} 人看`;
 }
 
 function renderMoments() {
   const list = $('momentList');
+  if (!list) return;
   list.innerHTML = '';
+  $('momentEmpty').classList.toggle('hidden', moments.length > 0);
+
   for (const mo of moments) {
-    remember({ id: mo.author, name: mo.authorName });
-    const liked = !!(me && mo.likes && mo.likes.includes(me.id));
-    const card = document.createElement('div');
+    remember({ id: mo.author, name: mo.authorName, avatar: mo.authorAvatar });
+    const mine = !!(me && mo.author === me.id);
+    const liked = !!(me && (mo.likes || []).includes(me.id));
+
+    const card = document.createElement('article');
     card.className = 'moment-card';
-    card.innerHTML = `
-      <div class="moment-head">
-        <div class="avatar"></div>
-        <div>
-          <div class="moment-author"></div>
-          <div class="moment-time"></div>
-        </div>
-      </div>
-      ${mo.text ? '<div class="moment-text-body"></div>' : ''}
-      ${mo.images && mo.images.length ? '<div class="moment-grid"></div>' : ''}
-      <button type="button" class="moment-like${liked ? ' on' : ''}">
-        <span class="heart">${ICON.heart}</span><span class="like-count"></span>
-      </button>`;
-    card.querySelector('.moment-author').textContent = nameOf(mo.author, mo.authorName);
-    card.querySelector('.moment-time').textContent = fmtTime(mo.at);
-    paintAvatar(card.querySelector('.moment-head .avatar'), mo.author, avatarOf(mo.author));
-    if (mo.text) card.querySelector('.moment-text-body').textContent = mo.text;
+
+    const av = document.createElement('span');
+    av.className = 'avatar';
+    paintAvatar(av, mo.author, mo.authorAvatar || avatarOf(mo.author));
+
+    const main = document.createElement('div');
+    main.className = 'moment-main';
+
+    const author = document.createElement('div');
+    author.className = 'moment-author';
+    author.textContent = mo.authorName || nameOf(mo.author);
+    main.appendChild(author);
+
+    if (mo.text) {
+      const body = document.createElement('div');
+      body.className = 'moment-text-body';
+      body.textContent = mo.text;
+      main.appendChild(body);
+    }
+
     if (mo.images && mo.images.length) {
-      const grid = card.querySelector('.moment-grid');
+      const grid = document.createElement('div');
+      grid.className = 'moment-grid' + (mo.images.length === 1 ? ' one' : mo.images.length === 2 ? ' two' : '');
       for (const u of mo.images) {
         const img = document.createElement('img');
         img.src = u;
@@ -2802,37 +2892,101 @@ function renderMoments() {
         img.onclick = () => showImagePreview(u);
         grid.appendChild(img);
       }
+      main.appendChild(grid);
     }
-    const likeBtn = card.querySelector('.moment-like');
-    card.querySelector('.like-count').textContent = mo.likes && mo.likes.length ? mo.likes.length : '点赞';
+
+    const foot = document.createElement('div');
+    foot.className = 'moment-foot';
+    const time = document.createElement('span');
+    time.className = 'moment-time';
+    time.textContent = fmtTime(mo.at);
+    foot.appendChild(time);
+
+    const scope = scopeLabel(mo);
+    if (mine && scope) {
+      const chip = document.createElement('span');
+      chip.className = 'moment-scope';
+      chip.innerHTML = ICON.lock;
+      chip.appendChild(document.createTextNode(scope));
+      foot.appendChild(chip);
+    }
+
+    if (mine) {
+      // 删除要点两下, 避免误触
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'moment-del';
+      del.textContent = '删除';
+      let armed = false;
+      del.onclick = () => {
+        if (!armed) {
+          armed = true;
+          del.textContent = '确认删除';
+          del.style.color = 'var(--danger)';
+          setTimeout(() => { armed = false; del.textContent = '删除'; del.style.color = ''; }, 3000);
+          return;
+        }
+        send({ type: 'momentDelete', id: mo.id });
+      };
+      foot.appendChild(del);
+    }
+
+    const likeBtn = document.createElement('button');
+    likeBtn.type = 'button';
+    likeBtn.className = 'moment-like' + (liked ? ' on' : '');
+    likeBtn.innerHTML = `<span class="heart">${ICON.heart}</span><span class="like-count"></span>`;
+    likeBtn.querySelector('.like-count').textContent =
+      mo.likes && mo.likes.length ? String(mo.likes.length) : '赞';
     likeBtn.onclick = () => {
-      if (!peer) return;
-      send({ type: 'momentLike', to: peer.id, id: mo.id });
-      // 先本地给个心形反馈, 服务端确认后 renderMoments 会覆盖
+      send({ type: 'momentLike', id: mo.id });
       likeBtn.classList.add('pop');
       setTimeout(() => likeBtn.classList.remove('pop'), 460);
     };
+    foot.appendChild(likeBtn);
+
+    main.appendChild(foot);
+    card.append(av, main);
     list.appendChild(card);
   }
 }
 
+// ---------- 发布器 ----------
+function openCompose() {
+  composeScope = 'all';
+  composeIds = new Set();
+  momentImages = [];
+  $('momentText').value = '';
+  renderMomentPics();
+  renderPerm();
+  $('momentComposeOverlay').classList.remove('hidden');
+  setTimeout(() => $('momentText').focus(), 120);
+}
+function closeCompose() {
+  $('momentComposeOverlay').classList.add('hidden');
+}
+$('momentComposeBtn').onclick = openCompose;
+$('momentCancel').onclick = closeCompose;
+$('momentComposeOverlay').addEventListener('click', (e) => {
+  if (e.target === $('momentComposeOverlay')) closeCompose();
+});
+
 $('momentPicBtn').onclick = () => $('momentPicker').click();
 $('momentPicker').addEventListener('change', async (e) => {
-  const files = [...e.target.files].slice(0, 4 - momentImages.length);
+  const files = [...e.target.files].slice(0, 9 - momentImages.length);
   e.target.value = '';
   if (!files.length) return;
   toast('上传图片中…');
   for (const f of files) {
     try {
       const small = await compressImage(f);
-      const url = await uploadFile(small);
-      momentImages.push(url);
+      momentImages.push(await uploadFile(small));
       renderMomentPics();
     } catch {
       toast('图片上传失败');
     }
   }
 });
+
 function renderMomentPics() {
   const box = $('momentPics');
   box.innerHTML = '';
@@ -2848,15 +3002,81 @@ function renderMomentPics() {
     };
     box.appendChild(w);
   });
+  box.appendChild($('momentPicBtn')); // 「+」格子永远排在最后
 }
-$('momentSend').onclick = () => {
+
+// 谁可以看: 全部好友 / 不给谁看 / 只给谁看
+function renderPerm() {
+  for (const b of $('permSeg').children) b.classList.toggle('on', b.dataset.scope === composeScope);
+  const picker = $('permPicker');
+  const summary = $('permSummary');
+
+  if (composeScope === 'all') {
+    picker.classList.add('hidden');
+    summary.textContent = '所有好友都能看到';
+    return;
+  }
+
+  picker.classList.remove('hidden');
+  picker.innerHTML = '';
+  if (!friends.length) {
+    summary.textContent = '你还没有好友';
+    return;
+  }
+  for (const f of friends) {
+    const row = document.createElement('button');
+    row.type = 'button';
+    row.className = 'perm-friend' + (composeIds.has(f.id) ? ' on' : '');
+    const av = document.createElement('span');
+    av.className = 'avatar';
+    paintAvatar(av, f.id, f.avatar);
+    const nm = document.createElement('span');
+    nm.className = 'nm';
+    nm.textContent = f.name;
+    const check = document.createElement('span');
+    check.className = 'perm-check';
+    check.innerHTML = ICON.check;
+    row.append(av, nm, check);
+    row.onclick = () => {
+      if (composeIds.has(f.id)) composeIds.delete(f.id);
+      else composeIds.add(f.id);
+      renderPerm();
+    };
+    picker.appendChild(row);
+  }
+
+  const n = composeIds.size;
+  if (composeScope === 'exclude') {
+    summary.textContent = n ? `除了选中的 ${n} 位好友，其他好友都能看到` : '还没选人，选中的好友将看不到这条';
+  } else {
+    summary.textContent = n ? `只有选中的 ${n} 位好友能看到` : '还没选人，至少要选一位好友';
+  }
+}
+
+$('permSeg').addEventListener('click', (e) => {
+  const b = e.target.closest('button[data-scope]');
+  if (!b) return;
+  composeScope = b.dataset.scope;
+  composeIds = new Set();
+  renderPerm();
+});
+
+$('momentPublish').onclick = () => {
   const text = $('momentText').value.trim();
   if (!text && !momentImages.length) return toast('写点内容或加张图吧');
-  if (!peer) return;
-  send({ type: 'moment', to: peer.id, text, images: momentImages });
-  $('momentText').value = '';
-  momentImages = [];
-  renderMomentPics();
+  if (composeScope === 'include' && !composeIds.size) return toast('「只给谁看」至少要选一位好友');
+  const ids = [...composeIds];
+  const ok = send({
+    type: 'momentPost',
+    text,
+    images: momentImages,
+    scope: composeScope,
+    allow: composeScope === 'include' ? ids : [],
+    deny: composeScope === 'exclude' ? ids : [],
+  });
+  if (!ok) return;
+  closeCompose();
+  toast('已发布');
 };
 
 // ---------- 入口 ----------
@@ -2892,9 +3112,15 @@ if (window.isSecureContext && 'serviceWorker' in navigator) ensureSW();
 
 // 从推送通知点进来: /?peer=123456 直接落到对应会话
 (function openFromQuery() {
-  const p = new URLSearchParams(location.search).get('peer');
-  if (p && /^[1-9]\d{5}$/.test(p)) {
-    activePeerId = p;
+  const q = new URLSearchParams(location.search);
+  const p = q.get('peer');
+  if (p && /^[1-9]\d{5}$/.test(p)) activePeerId = p;
+  // 朋友圈推送在页面没打开时点进来: /?moments=1
+  if (q.get('moments') === '1') {
+    // 登录完成(welcome)之后才会真正打开, 这里只记个标记
+    window.__openMomentsAfterLogin = true;
+  }
+  if (p || q.get('moments')) {
     try { history.replaceState(null, '', location.pathname); } catch { /* 忽略 */ }
   }
 })();
@@ -2924,3 +3150,41 @@ window.addEventListener('beforeunload', () => {
     try { send({ type: 'call', to: callPeer.id, action: 'hangup' }); } catch { /* 忽略 */ }
   }
 });
+
+// ================= 可见视口同步(iPhone 键盘适配) =================
+// iOS 弹出键盘时不会缩小布局视口, 而是平移「视觉视口」把输入框顶到可见区域,
+// 结果整页(连同顶栏头像)一起被推上去, 微信那种「顶栏不动、消息区压缩」的效果就没了。
+// 做法: 把根容器和全屏浮层锁到视觉视口上 —— top 用 offsetTop, 高度用 visualViewport.height。
+// 键盘弹起时: 顶栏仍在屏幕最上方, 输入栏正好贴着键盘上沿, 中间的消息区自动变矮。
+(function syncVisualViewport() {
+  const root = document.documentElement;
+  let raf = 0;
+
+  const apply = () => {
+    raf = 0;
+    const vv = window.visualViewport;
+    if (!vv) return;
+    const h = Math.round(vv.height);
+    const top = Math.round(vv.offsetTop);
+    root.style.setProperty('--vvh', h + 'px');
+    root.style.setProperty('--vvtop', top + 'px');
+    root.style.setProperty('--kb', Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop)) + 'px');
+    // iOS 顺手会把文档滚走一点, 一律归位
+    if (window.scrollX !== 0 || window.scrollY !== 0) window.scrollTo(0, 0);
+    // 键盘占掉高度后, 聊天内容要跟着贴到底部, 否则最后一条消息会被挡住
+    if (peer && document.activeElement === $('textInput')) scrollToBottom();
+  };
+
+  const schedule = () => { if (!raf) raf = requestAnimationFrame(apply); };
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', schedule, { passive: true });
+    window.visualViewport.addEventListener('scroll', schedule, { passive: true });
+  }
+  window.addEventListener('resize', schedule, { passive: true });
+  window.addEventListener('orientationchange', () => setTimeout(apply, 260), { passive: true });
+  // 聚焦后 iOS 会在动画结束时再滚一次, 补两刀
+  $('textInput').addEventListener('focus', () => { setTimeout(apply, 320); setTimeout(apply, 620); });
+  $('textInput').addEventListener('blur', () => setTimeout(apply, 120));
+  apply();
+})();

@@ -14,7 +14,7 @@
 <link rel="manifest" href="/manifest.json">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='9' fill='%23fbeee9'/><path d='M16 25.2s-9.2-5.7-9.2-11.5A5.2 5.2 0 0 1 16 9.5a5.2 5.2 0 0 1 9.2 4.2c0 5.8-9.2 11.5-9.2 11.5z' fill='%23e8603c'/></svg>">
 <link rel="apple-touch-icon" href="/icons/icon.svg">
-<link rel="stylesheet" href="/style.css?v=9">
+<link rel="stylesheet" href="/style.css?v=10">
 </head>
 <body>
 
@@ -56,7 +56,10 @@
           <span class="me-id">ID <b id="myIdLabel">------</b></span>
         </span>
       </button>
-      <!-- 加好友平时折叠起来, 不占列表空间 -->
+      <!-- 朋友圈入口 + 加好友(平时折叠起来, 不占列表空间) -->
+      <button id="momentsEntry" class="icon-btn" type="button" title="朋友圈" aria-label="朋友圈">
+        <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.6"/><path d="M12 3.4v4.2M12 16.4v4.2M3.4 12h4.2M16.4 12h4.2"/><circle cx="12" cy="12" r="2.6"/></svg>
+      </button>
       <button id="addToggle" class="icon-btn" type="button" title="添加好友" aria-label="添加好友" aria-expanded="false">
         <svg viewBox="0 0 24 24"><path d="M12 5.2v13.6M5.2 12h13.6"/></svg>
       </button>
@@ -94,27 +97,10 @@
             <div class="peer-status" id="peerStatus">连接中…</div>
           </div>
         </div>
-        <!-- 通话 / 动态 收进这一个按钮里 -->
-        <button id="chatMenuBtn" class="icon-btn" type="button" title="更多操作" aria-label="更多操作">
-          <svg viewBox="0 0 24 24"><circle cx="5.6" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/><circle cx="18.4" cy="12" r="1.4" fill="currentColor" stroke="none"/></svg>
-        </button>
+        <span class="topbar-spacer" aria-hidden="true"></span>
       </header>
 
       <div id="msgList" class="msg-list"></div>
-
-      <!-- 动态 -->
-      <div id="momentsView" class="moments hidden">
-        <div class="moment-compose">
-          <textarea id="momentText" class="moment-text" maxlength="1000" rows="2" placeholder="想分享点什么…"></textarea>
-          <div id="momentPics" class="moment-pics"></div>
-          <div class="moment-actions">
-            <button id="momentPicBtn" class="btn-mini ghost" type="button"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3.6" y="5.8" width="16.8" height="12.4" rx="3"/><circle cx="8.9" cy="10.6" r="1.3"/><path d="M4.8 17.2l4-4 2.8 2.6 3-3.4 4.2 4.4"/></svg>加图</button>
-            <button id="momentSend" class="btn-mini" type="button">发布</button>
-          </div>
-        </div>
-        <div id="momentList" class="moment-list"></div>
-      </div>
-      <input type="file" id="momentPicker" class="visually-hidden" accept="image/*" multiple>
 
       <footer id="inputbar" class="inputbar">
         <button id="voiceToggle" class="input-btn" type="button" title="切换语音输入" aria-label="切换语音输入">
@@ -131,7 +117,7 @@
         </button>
         <button id="sendBtn" class="send-btn hidden" type="button">发送</button>
 
-        <!-- 相册 / 拍照 / 文件 / 表情 集中在这一个面板 -->
+        <!-- 相册 / 拍照 / 通话 / 文件 / 表情 集中在这一个面板 -->
         <div id="morePanel" class="more-panel hidden">
           <div class="more-actions">
             <button class="more-cell" id="albumBtn" type="button">
@@ -141,6 +127,10 @@
             <button class="more-cell" id="cameraBtn" type="button">
               <span class="more-ico"><svg viewBox="0 0 24 24"><path d="M4 7.6h2.6L8 5.6h8l1.4 2H20a1.4 1.4 0 0 1 1.4 1.4v9.4A1.4 1.4 0 0 1 20 19.8H4a1.4 1.4 0 0 1-1.4-1.4V9A1.4 1.4 0 0 1 4 7.6z"/><circle cx="12" cy="13.4" r="3.2"/></svg></span>
               <span class="more-txt">拍照</span>
+            </button>
+            <button class="more-cell" id="callBtn" type="button">
+              <span class="more-ico"><svg viewBox="0 0 24 24"><path d="M6.4 3.6h2.3l1.4 3.6-1.9 1.3a11.4 11.4 0 0 0 6 6l1.3-1.9 3.6 1.4v2.3a2.2 2.2 0 0 1-2.4 2.2C10.7 18 6 13.3 4.2 6a2.2 2.2 0 0 1 2.2-2.4z" fill="currentColor" stroke="none"/></svg></span>
+              <span class="more-txt">语音通话</span>
             </button>
             <button class="more-cell" id="fileBtn" type="button">
               <span class="more-ico"><svg viewBox="0 0 24 24"><path d="M15.6 7.4 8.9 14a2.6 2.6 0 0 0 3.7 3.7l6.6-6.6a4.6 4.6 0 0 0-6.5-6.5L5.9 11a6.6 6.6 0 0 0 9.3 9.3l3.8-3.8"/></svg></span>
@@ -164,21 +154,60 @@
   </section>
 </div>
 
-<!-- ===== 聊天操作面板(通话 / 动态) ===== -->
-<div id="chatMenuOverlay" class="sheet-overlay hidden">
-  <div class="sheet-card action-sheet">
-    <div class="action-title" id="chatMenuTitle">操作</div>
-    <button id="callBtn" class="action-row" type="button">
-      <span class="action-ico"><svg viewBox="0 0 24 24"><path d="M6.4 3.6h2.3l1.4 3.6-1.9 1.3a11.4 11.4 0 0 0 6 6l1.3-1.9 3.6 1.4v2.3a2.2 2.2 0 0 1-2.4 2.2C10.7 18 6 13.3 4.2 6a2.2 2.2 0 0 1 2.2-2.4z" fill="currentColor" stroke="none"/></svg></span>
-      <span class="action-text"><b>语音通话</b><i>对方在线时可以拨打</i></span>
+<!-- ===== 朋友圈(独立页面, 盖在主界面之上) ===== -->
+<section id="momentsView" class="moments-page hidden">
+  <header class="topbar">
+    <button class="back" id="momentsBack" type="button" aria-label="返回"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14.5 5.5 8 12l6.5 6.5"/></svg></button>
+    <div class="topbar-title">朋友圈</div>
+    <button id="momentComposeBtn" class="icon-btn" type="button" title="发布朋友圈" aria-label="发布朋友圈">
+      <svg viewBox="0 0 24 24"><path d="M4 7.6h2.6L8 5.6h8l1.4 2H20a1.4 1.4 0 0 1 1.4 1.4v9.4A1.4 1.4 0 0 1 20 19.8H4a1.4 1.4 0 0 1-1.4-1.4V9A1.4 1.4 0 0 1 4 7.6z"/><circle cx="12" cy="13.4" r="3.2"/></svg>
     </button>
-    <button id="momentsBtn" class="action-row" type="button">
-      <span class="action-ico"><svg viewBox="0 0 24 24"><rect x="3.8" y="5.6" width="16.4" height="12.8" rx="3"/><circle cx="9" cy="10.4" r="1.35"/><path d="M4.9 17.3l4.1-4.1 2.9 2.7 3.1-3.5 4.3 4.6"/></svg></span>
-      <span class="action-text"><b>动态</b><i>只有你们两个人能看到</i></span>
-    </button>
-    <button id="chatMenuClose" class="btn-mini ghost action-cancel" type="button">取消</button>
+  </header>
+
+  <div id="momentsScroll" class="moments">
+    <div class="moments-hero">
+      <div class="moments-cover"></div>
+      <div class="moments-me">
+        <span class="moments-me-name" id="momentsMeName"></span>
+        <span class="avatar moments-me-avatar" id="momentsMeAvatar"></span>
+      </div>
+    </div>
+    <div id="momentList" class="moment-list"></div>
+    <p class="empty-tip" id="momentEmpty">还没有人发朋友圈</p>
+  </div>
+</section>
+
+<!-- ===== 发布朋友圈 ===== -->
+<div id="momentComposeOverlay" class="sheet-overlay hidden">
+  <div class="sheet-card compose-card">
+    <div class="sheet-head">
+      <button id="momentCancel" class="btn-text" type="button">取消</button>
+      <div class="sheet-title">发布朋友圈</div>
+      <button id="momentPublish" class="btn-mini" type="button">发布</button>
+    </div>
+    <div class="compose-body">
+      <textarea id="momentText" class="moment-text" maxlength="1000" rows="4" placeholder="这一刻的想法…"></textarea>
+      <div id="momentPics" class="moment-pics"></div>
+      <button id="momentPicBtn" class="compose-add" type="button" aria-label="添加图片">
+        <svg viewBox="0 0 24 24"><path d="M12 5.2v13.6M5.2 12h13.6"/></svg>
+      </button>
+
+      <div class="perm">
+        <div class="perm-head">
+          <span class="perm-label">谁可以看</span>
+          <div class="perm-seg" id="permSeg">
+            <button type="button" data-scope="all" class="on">全部好友</button>
+            <button type="button" data-scope="exclude">不给谁看</button>
+            <button type="button" data-scope="include">只给谁看</button>
+          </div>
+        </div>
+        <div id="permPicker" class="perm-picker hidden"></div>
+        <div id="permSummary" class="perm-summary">所有好友都能看到</div>
+      </div>
+    </div>
   </div>
 </div>
+<input type="file" id="momentPicker" class="visually-hidden" accept="image/*" multiple>
 
 <!-- ===== 录音浮层 ===== -->
 <div id="recordingOverlay" class="rec-overlay hidden">
@@ -377,6 +406,6 @@
 </div>
 
 <div id="toast" class="toast"></div>
-<script src="/app.js?v=9"></script>
+<script src="/app.js?v=10"></script>
 </body>
 </html>

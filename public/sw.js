@@ -66,7 +66,8 @@ self.addEventListener('push', (event) => {
       peerId: data.peerId || '',
       type: data.type || 'message',
       unread: data.unread || 0,
-      url: data.peerId ? `/?peer=${data.peerId}` : '/',
+      // 朋友圈通知没有会话可跳, 单独给一个入口
+      url: data.peerId ? `/?peer=${data.peerId}` : data.type === 'moment' ? '/?moments=1' : '/',
     },
   };
   if (isCall) {
