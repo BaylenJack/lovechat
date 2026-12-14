@@ -1668,7 +1668,11 @@ async function createPeer() {
     if (!callPeer) return;
     send({ type: 'signal', to: callPeer.id, signal: { type: 'ice', ice: e.candidate } });
   };
-  pc.ontrack = (e) => { if (e.streams[0]) playRemoteAudio(e.streams[0]); };
+  // 个别浏览器 ontrack 不带 streams, 退回用 track 自己拼一条, 否则远端音永远挂不上
+  pc.ontrack = (e) => {
+    const stream = (e.streams && e.streams[0]) || (e.track ? new MediaStream([e.track]) : null);
+    if (stream) playRemoteAudio(stream);
+  };
   pc.oniceconnectionstatechange = () => {
     const s = pc && pc.iceConnectionState;
     if (s === 'failed' || s === 'disconnected') {
@@ -1703,39 +1707,123 @@ async function restartIce() {
   }
 }
 
-function unlockAudio() {
-  ensureAudioCtx();
-  if (!remoteAudio) {
-    remoteAudio = new Audio();
-    remoteAudio.style.display = 'none';
-    document.body.appendChild(remoteAudio);
-  }
-  remoteAudio.muted = true;
-  tryPlay(remoteAudio);
+// 远端音频: iPad / iPhone 上「接通了却没声音」几乎都出在播放这一侧, 原因有三个
+//  1) iOS / iPadOS 26 起才有 setSinkId, 但它对单轨 WebRTC 远端流是静默失效的(WebKit bug 320087):
+//     Promise 正常 resolve、sinkId 也变了, 实际却不切; 远端音走的是 WebRTC 自己的管线, 压根不经过它 ——
+//     通话接通时自动调一次, 反而可能把声音弄丢。对策: iOS 上一律不碰, 也不自动调用;
+//  2) Safari 27 的回归(WebKit bug 328988): 页面在采集麦克风时远端 MediaStream 也不自动播,
+//     play() 必须落在用户手势里才会响。对策: 播不起来就提示, 并在之后任何一次点按里再踢一次;
+//  3) WebKit 的音频渲染器偶尔起不来(WebKit bug 198545), 重新赋一次 srcObject 就能恢复。
+//     对策: 挂上后盯几秒, 还在 paused 就重挂一遍。
+
+// 一段 50ms 的静音 WAV: 在用户手势里把媒体元素真正播起来一次, iOS 只认这种「手势内成功过」的元素
+let silentWavUrl = '';
+function silentWav() {
+  if (silentWavUrl) return silentWavUrl;
+  const n = 400;
+  const buf = new ArrayBuffer(44 + n);
+  const v = new DataView(buf);
+  const str = (o, s) => { for (let i = 0; i < s.length; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+  str(0, 'RIFF'); v.setUint32(4, 36 + n, true); str(8, 'WAVE'); str(12, 'fmt ');
+  v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+  v.setUint32(24, 8000, true); v.setUint32(28, 8000, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+  str(36, 'data'); v.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) v.setUint8(44 + i, 128);
+  silentWavUrl = URL.createObjectURL(new Blob([buf], { type: 'audio/wav' }));
+  return silentWavUrl;
 }
 
-function tryPlay(audio) {
-  audio.play().then(() => {
-    audio.muted = false;
-    if (audio.srcObject) audio.play().catch(() => {});
-  }).catch(() => {
-    const retry = () => { try { audio.play(); } catch { /* 忽略 */ } };
-    document.addEventListener('click', retry, { once: true });
-    document.addEventListener('touchstart', retry, { once: true });
-  });
+let remoteStream = null;
+let remoteWatch = null;
+
+function ensureRemoteAudio() {
+  if (remoteAudio) return remoteAudio;
+  const a = document.createElement('audio');
+  a.setAttribute('playsinline', '');
+  a.setAttribute('webkit-playsinline', '');
+  a.preload = 'auto';
+  // 元素必须挂在文档里(离屏的媒体元素在 WebKit 上更容易不出声);
+  // 没有 controls 的 audio 会被浏览器强制 display:none, 这是浏览器行为, 改不掉也不需要改
+  a.style.cssText = 'position:fixed;left:0;bottom:0;width:1px;height:1px;opacity:0;pointer-events:none;';
+  document.body.appendChild(a);
+  remoteAudio = a;
+  return a;
+}
+
+// 在用户手势里调用(拨打 / 接听): 用一段静音把元素解锁
+function unlockAudio() {
+  ensureAudioCtx();
+  const a = ensureRemoteAudio();
+  a.muted = false;
+  a.volume = 1;
+  if (a.srcObject) {
+    try { const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch { /* 忽略 */ }
+    return;
+  }
+  a.src = silentWav();
+  try { const p = a.play(); if (p && p.catch) p.catch(() => {}); } catch { /* 忽略 */ }
+}
+
+function showAudioHint(on) {
+  const el = $('callAudioHint');
+  if (el) el.classList.toggle('hidden', !on || callState === 'idle');
+}
+
+function kickRemoteAudio(force = false) {
+  const a = remoteAudio;
+  if (!a || !a.srcObject) return;
+  if (!force && !a.paused) return;
+  a.muted = false;
+  a.volume = 1;
+  let p = null;
+  try { p = a.play(); } catch { /* 忽略 */ }
+  if (p && typeof p.then === 'function') {
+    p.then(() => showAudioHint(false)).catch(() => showAudioHint(true));
+  }
+}
+
+function clearRemoteWatch() {
+  if (remoteWatch) { clearInterval(remoteWatch); remoteWatch = null; }
+}
+
+// 挂上远端流之后盯着它: 几秒内还没播起来就换种方式重挂, 再不行就提示用户点一下
+function armRemoteWatch() {
+  clearRemoteWatch();
+  let n = 0;
+  remoteWatch = setInterval(() => {
+    if ((callState !== 'talking' && callState !== 'reconnecting') || !remoteAudio || !remoteAudio.srcObject) {
+      clearRemoteWatch();
+      return;
+    }
+    if (!remoteAudio.paused) { showAudioHint(false); clearRemoteWatch(); return; }
+    n += 1;
+    if (n === 2 || n === 5) {
+      // WebKit 的老毛病: 重新赋一次 srcObject 会新建音频渲染器, 往往就把声音找回来了
+      try { const s = remoteAudio.srcObject; remoteAudio.srcObject = null; remoteAudio.srcObject = s; } catch { /* 忽略 */ }
+    }
+    if (n >= 8) { clearRemoteWatch(); showAudioHint(true); return; }
+    kickRemoteAudio(true);
+  }, 600);
 }
 
 function playRemoteAudio(stream) {
-  if (!remoteAudio) {
-    remoteAudio = new Audio();
-    remoteAudio.style.display = 'none';
-    document.body.appendChild(remoteAudio);
-  }
-  remoteAudio.srcObject = stream;
-  tryPlay(remoteAudio);
-  applySpeaker();
+  remoteStream = stream;
+  const a = ensureRemoteAudio();
+  a.removeAttribute('src');
+  a.srcObject = stream;
+  stream.getAudioTracks().forEach((t) => { t.onunmute = () => kickRemoteAudio(true); });
+  kickRemoteAudio(true);
+  armRemoteWatch();
   $('callEq').classList.add('on');
 }
+
+// Safari 27 的回归要求 play() 落在用户手势里: 通话期间任何一次点按都顺手把远端音频踢一下
+['pointerup', 'touchend', 'click'].forEach((ev) => {
+  document.addEventListener(ev, () => {
+    if (callState !== 'talking' && callState !== 'reconnecting') return;
+    if (remoteAudio && remoteAudio.srcObject && remoteAudio.paused) kickRemoteAudio(true);
+  }, { passive: true });
+});
 
 async function startCall() {
   if (callState !== 'idle' || !peer) return;
@@ -1853,16 +1941,17 @@ function showCallUI(mode) {
   show('callHangup', mode === 'calling' || mode === 'talking' || mode === 'reconnecting');
   $('ctlCenterLabel').textContent = mode === 'ringing' ? '接听' : mode === 'calling' ? '取消' : '挂断';
 
-  // 右: 通话中才有免提
-  show('callSpeaker', mode === 'talking');
-  $('ctlRightLabel').textContent = mode === 'talking' ? (speakerOn ? '免提中' : '免提') : '';
+  // 右: 通话中才有免提; iPhone / iPad 上由系统决定输出, 不显示这个按钮
+  const canSpk = canPickOutput();
+  show('callSpeaker', mode === 'talking' && canSpk);
+  $('ctlRightLabel').textContent = mode === 'talking' && canSpk ? (speakerOn ? '免提中' : '免提') : '';
   $('callSpeaker').classList.toggle('on', speakerOn);
   $('callMute').classList.toggle('on', muted);
 
   // 空槽位不占宽度, 让按钮组始终居中
   const slots = document.querySelectorAll('.call-controls .ctl');
   if (slots[0]) slots[0].style.display = (mode === 'ringing' || mode === 'talking') ? '' : 'none';
-  if (slots[2]) slots[2].style.display = mode === 'talking' ? '' : 'none';
+  if (slots[2]) slots[2].style.display = (mode === 'talking' && canSpk) ? '' : 'none';
 
   // 只有响铃态才允许铃声存在: 一旦进入其它状态(含接听瞬间)立即停
   if (mode !== 'ringing') stopRing();
@@ -2001,7 +2090,10 @@ function endCall(reason) {
   callTimerRaf = null;
   if (pc) { try { pc.close(); } catch { /* 忽略 */ } pc = null; }
   if (localStream) { localStream.getTracks().forEach((t) => t.stop()); localStream = null; }
-  if (remoteAudio) { remoteAudio.srcObject = null; remoteAudio.remove(); remoteAudio = null; }
+  clearRemoteWatch();
+  remoteStream = null;
+  showAudioHint(false);
+  if (remoteAudio) { remoteAudio.srcObject = null; remoteAudio.removeAttribute('src'); remoteAudio.remove(); remoteAudio = null; }
   pendingIce = [];
   pendingOffer = null;
   muted = false;
@@ -2101,10 +2193,15 @@ function toggleMute() {
   toast(muted ? '已静音' : '已恢复');
 }
 
-// 免提: 桌面 Chrome 支持 setSinkId, 移动端多数不支持, 做能力兜底
+// 免提: 只有桌面 Chromium 的 setSinkId 靠谱。
+// iOS / iPadOS 26 起虽然也有 setSinkId, 但它对单轨 WebRTC 远端流是静默失效的(WebKit bug 320087):
+// Promise 正常 resolve、sinkId 也变了, 实际声音却不切; 更麻烦的是远端音走的是 WebRTC 自己的管线,
+// 根本不经过它 —— 通话接通时自动调一次, 反而可能把声音弄丢。所以 iOS 上一律不碰, 也不自动调用。
+const canPickOutput = () => typeof HTMLMediaElement !== 'undefined'
+  && typeof HTMLMediaElement.prototype.setSinkId === 'function' && !isIOS();
+
 async function applySpeaker() {
-  if (!remoteAudio) return;
-  if (typeof remoteAudio.setSinkId !== 'function') return;
+  if (!canPickOutput() || !remoteAudio) return;
   try {
     const devices = await navigator.mediaDevices.enumerateDevices();
     const outputs = devices.filter((d) => d.kind === 'audiooutput');
@@ -2117,11 +2214,70 @@ async function applySpeaker() {
 }
 
 function toggleSpeaker() {
-  if (typeof remoteAudio?.setSinkId !== 'function') return toast('当前设备不支持切换扬声器');
+  if (!canPickOutput()) return toast('当前设备由系统决定声音输出');
   speakerOn = !speakerOn;
   applySpeaker();
   $('callSpeaker').classList.toggle('on', speakerOn);
   $('ctlRightLabel').textContent = speakerOn ? '免提中' : '免提';
+}
+
+// ---------- 通话诊断 ----------
+// 「接通但没声音」只有两种可能: 压根没收到音频包, 或者收到了但播放被系统拦住。
+// 连点 5 下通话状态文字(或网址带 ?debug=call)就能看到是哪种, 不用猜。
+let callDiagTimer = null;
+
+async function collectCallDiag() {
+  const lines = [];
+  const ua = navigator.userAgent;
+  const iosVer = (ua.match(/OS (\d+[._]\d+)/) || [])[1] || '-';
+  lines.push(`UA: ${ua}`);
+  lines.push(`系统版本: ${iosVer}  isIOS=${isIOS()}  主屏幕=${isStandalone()}`);
+  lines.push(`用户激活: ${navigator.userActivation ? navigator.userActivation.isActive : '-'}`);
+  lines.push(`状态: ${callState}  setSinkId=${typeof HTMLMediaElement.prototype.setSinkId === 'function'}  可选输出=${canPickOutput()}`);
+  const a = remoteAudio;
+  lines.push(a
+    ? `音频元素: paused=${a.paused} muted=${a.muted} volume=${a.volume} readyState=${a.readyState} t=${a.currentTime.toFixed(2)} 有流=${!!a.srcObject}`
+    : '音频元素: 还没有');
+  if (remoteStream) {
+    remoteStream.getAudioTracks().forEach((t, i) => {
+      lines.push(`远端轨道${i}: ${t.readyState} muted=${t.muted} enabled=${t.enabled}`);
+    });
+  }
+  if (localStream) {
+    localStream.getAudioTracks().forEach((t, i) => {
+      lines.push(`本地轨道${i}: ${t.readyState} enabled=${t.enabled}`);
+    });
+  }
+  if (pc) {
+    lines.push(`连接: ice=${pc.iceConnectionState} conn=${pc.connectionState}`);
+    try {
+      const stats = await pc.getStats();
+      stats.forEach((r) => {
+        if (r.type === 'inbound-rtp' && r.kind === 'audio') {
+          lines.push(`收: 包=${r.packetsReceived || 0} 字节=${r.bytesReceived || 0} 音量=${r.audioLevel ?? '-'}`);
+        } else if (r.type === 'outbound-rtp' && r.kind === 'audio') {
+          lines.push(`发: 包=${r.packetsSent || 0} 字节=${r.bytesSent || 0}`);
+        } else if (r.type === 'candidate-pair' && r.state === 'succeeded') {
+          lines.push(`通路: rtt=${r.currentRoundTripTime ?? '-'}`);
+        }
+      });
+    } catch (e) {
+      lines.push(`getStats 失败: ${e && e.message}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+async function showCallDiag() {
+  const el = $('callDiag');
+  if (!el) return;
+  el.classList.remove('hidden');
+  el.textContent = await collectCallDiag();
+  clearInterval(callDiagTimer);
+  callDiagTimer = setInterval(async () => {
+    if (callState === 'idle') { clearInterval(callDiagTimer); el.classList.add('hidden'); return; }
+    el.textContent = await collectCallDiag();
+  }, 1500);
 }
 
 // ---------- 通话降噪开关(通话界面左上角) ----------
@@ -2649,6 +2805,24 @@ $('callMinBtn').onclick = minimizeCall;
 $('miniRestore').onclick = (e) => { e.stopPropagation(); restoreCall(); };
 $('miniHangup').onclick = (e) => { e.stopPropagation(); endCall(); };
 $('callNoiseBtn').onclick = toggleNoise;
+
+// 播放被系统拦住时给一个「点一下」的入口(点它本身就是一次用户手势)
+$('callAudioHint').onclick = () => kickRemoteAudio(true);
+
+// 诊断面板: 连点 5 下通话状态文字, 或网址带 ?debug=call
+let callDiagTaps = 0;
+let callDiagTapTimer = null;
+$('callStatus').addEventListener('click', () => {
+  callDiagTaps += 1;
+  clearTimeout(callDiagTapTimer);
+  callDiagTapTimer = setTimeout(() => { callDiagTaps = 0; }, 900);
+  if (callDiagTaps >= 5) { callDiagTaps = 0; showCallDiag(); }
+});
+if (/[?&]debug=call\b/.test(location.search)) {
+  setInterval(() => {
+    if (callState !== 'idle' && $('callDiag').classList.contains('hidden')) showCallDiag();
+  }, 1000);
+}
 
 // 未接来电留言界面
 $('noteStart').onclick = () => { ensureAudioCtx(); startNoteRecording(); };
