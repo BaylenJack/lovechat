@@ -24,6 +24,9 @@ const MAX_CONV_HISTORY = 300; // 每个会话保留最近 300 条
 const MAX_MOMENTS = 300; // 朋友圈时间线保留最近 300 条
 const MAX_COMMENTS = 200; // 每条动态最多保留 200 条评论
 const MAX_FRIENDS = 200;
+// 端到端加密: 服务端只保存/转发公钥包与密文, 永远看不到明文
+const MAX_BUNDLE = 4096; // 单个公钥包 JSON 长度上限
+const MAX_CIPHER = 5 * 1024 * 1024; // 单条密文上限(与消息上限一致)
 // 未接来电 / 通话留言
 const MAX_NOTE_SEC = 60; // 留言最长 60 秒
 const CALL_MISS_REASONS = new Set(['offline', 'noanswer', 'rejected', 'busy', 'note']);
@@ -50,8 +53,9 @@ function isCanonical(req) {
 // keys:  sha256(设备 token) -> userId
 // convs: "小id_大id" -> { messages[], read{}, moments[] (旧版按会话隔离的动态, 已迁移不再使用) }
 // moments: 全局朋友圈时间线 -> { id, author, authorName, text, images[], at, likes[], scope, allow[], deny[] }
+// e2ee: userId -> 公钥包 { v, curve, ik, signPub, spk:{id,pub,sig}, at } —— 只有公钥, 无私钥
 // rooms: 旧版房间数据, 只保留不再使用(迁移时原样留在存档里, 不销毁)
-const store = { users: {}, keys: {}, convs: {}, rooms: {}, moments: [] };
+const store = { users: {}, keys: {}, convs: {}, rooms: {}, moments: [], e2ee: {} };
 
 try {
   if (fs.existsSync(DATA_FILE)) {
@@ -62,6 +66,7 @@ try {
     store.convs = store.convs || {};
     store.rooms = store.rooms || {};
     store.moments = Array.isArray(store.moments) ? store.moments : [];
+    store.e2ee = store.e2ee && typeof store.e2ee === 'object' ? store.e2ee : {};
     const legacyRooms = Object.keys(store.rooms).length;
     console.log(`[store] 已恢复 ${Object.keys(store.users).length} 个用户 / ${Object.keys(store.convs).length} 个会话` +
       (legacyRooms ? ` (另有 ${legacyRooms} 个旧版房间数据, 已保留但不再使用)` : ''));
@@ -458,6 +463,7 @@ function shouldPush(userId) {
 
 const previewOf = (m) => {
   if (!m) return '';
+  if (m.kind === 'e2ee') return '[加密消息]'; // 服务端没有密钥, 看不到内容
   if (m.kind === 'text') return m.text.slice(0, 60);
   if (m.kind === 'voice') return '[语音]';
   if (m.kind === 'call') return m.url ? '[未接来电留言]' : '[未接来电]';
@@ -545,7 +551,8 @@ function lastMessage(a, b) {
   const m = c.messages[c.messages.length - 1];
   return {
     kind: m.kind,
-    text: m.kind === 'text' ? m.text.slice(0, 40)
+    text: m.kind === 'e2ee' ? '[加密消息]'
+      : m.kind === 'text' ? m.text.slice(0, 40)
       : m.kind === 'voice' ? '[语音]'
       : m.kind === 'call' ? (m.url ? '[未接来电留言]' : '[未接来电]')
       : m.kind === 'image' ? '[图片]' : '[文件]',
@@ -787,6 +794,7 @@ function handle(ws, msg) {
       const peerReadAt = c.read[peerId] || 0;
       markRead(me.id, peerId); // 打开即已读, 对方会收到回执
       send(ws, 'chatOpened', {
+        peerId,
         peer: profileOf(peerUser),
         online: isOnline(peerId),
         lastSeen: peerUser.lastSeen || 0,
@@ -920,6 +928,63 @@ function handle(ws, msg) {
       break;
     }
 
+    // ---- 端到端加密 ----
+    // 公钥目录: 只存公钥, 私钥从不上传。发布前做形状与长度校验, 防止有人塞垃圾数据。
+    case 'e2eePublish': {
+      const b = msg.bundle;
+      const ok = b && b.v === 1 && ['X25519', 'P-256'].includes(b.curve)
+        && typeof b.ik === 'string' && typeof b.signPub === 'string'
+        && b.spk && b.spk.id === 'spk1'
+        && typeof b.spk.pub === 'string' && typeof b.spk.sig === 'string';
+      if (!ok) return send(ws, 'error', { error: '加密公钥格式不合法' });
+      const raw = JSON.stringify(b);
+      if (raw.length > MAX_BUNDLE) return send(ws, 'error', { error: '加密公钥过大' });
+      const isB64 = (s, max) => typeof s === 'string' && s.length > 0 && s.length <= max && /^[A-Za-z0-9+/]+={0,2}$/.test(s);
+      if (!isB64(b.ik, 128) || !isB64(b.signPub, 128) || !isB64(b.spk.pub, 128) || !isB64(b.spk.sig, 128)) {
+        return send(ws, 'error', { error: '加密公钥含非法字符' });
+      }
+      store.e2ee[me.id] = { ...b, at: Date.now() };
+      markDirty();
+      send(ws, 'e2eePublished', { at: store.e2ee[me.id].at });
+      break;
+    }
+
+    case 'e2eeFetch': {
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      send(ws, 'e2eeBundle', { peerId: to, bundle: store.e2ee[to] || null });
+      break;
+    }
+
+    // 密文消息: 服务端只校验信封形状和好友关系, 内容原样落盘/转发。
+    // 注意这里绝不能解析 box 里的 plaintext —— 服务端本来也没有密钥。
+    case 'e2eeSend': {
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      const box = msg.box;
+      const ok = box && box.v === 1 && box.header && typeof box.header.dh === 'string'
+        && Number.isInteger(box.header.n) && box.header.n >= 0 && Number.isInteger(box.header.pn)
+        && typeof box.ct === 'string';
+      if (!ok) return send(ws, 'error', { error: '加密消息格式不合法' });
+      if (JSON.stringify(box).length > MAX_CIPHER) return send(ws, 'error', { error: '加密消息过大' });
+      if (!/^[A-Za-z0-9+/]+={0,2}$/.test(box.ct) || box.ct.length > MAX_CIPHER) {
+        return send(ws, 'error', { error: '密文含非法字符' });
+      }
+      // header.init 是 X3DH 的临时公钥, 结构必须固定, 否则接收方解不出来
+      if (box.header.init) {
+        const h = box.header.init;
+        if (typeof h.ik !== 'string' || typeof h.ek !== 'string' || typeof h.spkId !== 'string'
+          || h.ik.length > 128 || h.ek.length > 128 || h.spkId.length > 64) {
+          return send(ws, 'error', { error: '加密会话初始化数据不合法' });
+        }
+      }
+      // 媒体: url 指向的是已加密的文件, 密钥只放在密文 box 里
+      const m = { id: uuidv4(), from: me.id, fromName: me.name, kind: 'e2ee', box, at: Date.now() };
+      if (validUrl(msg.url)) m.url = msg.url;
+      pushMessage(me.id, to, m);
+      break;
+    }
+
     // ---- 未接来电 / 通话留言 ----
     // 打过去没接通(不在线 / 无人接听 / 被拒 / 忙线)时记一条「未接来电」,
     // 之后录的留言直接挂在这条记录上, 对方看到的是一张「未接来电 + 留言」的卡片。
@@ -948,6 +1013,40 @@ function handle(ws, msg) {
         at: m.at,
         ttl: 43200,
       });
+      break;
+    }
+
+    // 加密留言: 语音字节与时长/文件名都放在密文 box 里, 服务端只看到加密文件地址
+    case 'e2eeNote': {
+      const to = msg.to;
+      if (!validId(to) || !isFriend(me, to)) return send(ws, 'error', { error: '对方还不是你的好友' });
+      if (!validUrl(msg.url)) return send(ws, 'error', { error: '留言文件地址不合法' });
+      const box = msg.box;
+      if (!box || box.v !== 1 || !box.header || typeof box.ct !== 'string' || JSON.stringify(box).length > MAX_CIPHER) {
+        return send(ws, 'error', { error: '加密留言格式不合法' });
+      }
+      const note = { url: msg.url, box, noteAt: Date.now() };
+      const push = {
+        type: 'voicemail', title: `${me.name} 的未接来电留言`, body: '给你留了一段语音，点开就能听',
+        peerId: me.id, tag: `lc-miss-${me.id}`, at: Date.now(), ttl: 43200,
+      };
+      const prev = lastCallMessage(me.id, to);
+      if (prev && !prev.url && Date.now() - prev.at < NOTE_ATTACH_MS) {
+        Object.assign(prev, note);
+        markDirty();
+        const target = store.users[to];
+        if (target) {
+          target.unread = target.unread || {};
+          target.unread[me.id] = (target.unread[me.id] || 0) + 1;
+        }
+        deliver(me.id, 'messageUpdate', { peerId: to, message: prev });
+        deliver(to, 'messageUpdate', { peerId: me.id, message: prev });
+        pushSocial(to); pushSocial(me.id);
+        if (target && shouldPush(to)) sendPush(target, { ...push, unread: target.unread[me.id] || 1 }).catch(() => {});
+        break;
+      }
+      const m = { id: uuidv4(), from: me.id, fromName: me.name, kind: 'call', reason: 'note', at: Date.now(), ...note };
+      pushMessage(me.id, to, m, push);
       break;
     }
 

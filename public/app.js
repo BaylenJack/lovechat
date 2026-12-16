@@ -175,6 +175,34 @@ let peerReadAt = 0;       // 对方读到的时间戳: 我的消息 at <= peerRe
 const people = {};        // id -> { id, name, avatar } 资料缓存
 const renderedIds = new Set(); // 当前会话已渲染的消息 id, 防重复
 
+// 端到端加密: 密钥只在设备本地, 服务器只有公钥和密文
+const e2ee = {
+  ready: false,        // 身份密钥是否就绪
+  error: '',           // 不支持时的提示
+  bundles: {},         // peerId -> 公钥包(从服务器取的)
+  sessions: new Set(), // 已建立会话的 peerId
+  busy: new Set(),     // 正在建立会话, 防并发重复协商
+  pendingInit: {},     // peerId -> X3DH 首条消息要带的 init 头
+  enc: null,           // LCCrypto 实例
+  plainCache: new Map(), // 消息 id -> 已解开的明文(棘轮不可倒退, 历史重开只能查缓存)
+  bundlePromises: new Map(), // peerId -> 正在拉取公钥包的 Promise
+  chain: Promise.resolve(), // 串行化解密, 防止并发打乱棘轮序号
+};
+// 棘轮只能前进, 刷新页面后没法倒退回旧密钥; 解密过的消息只在本地留一份明文,
+// 跟所有端到端加密聊天软件一样: 服务器与传输链路始终只有密文。
+const PLAIN_CACHE_KEY = 'lovechat.e2ee.plain';
+const PLAIN_CACHE_MAX = 800;
+function e2eeRememberPlain(m) {
+  if (!m || !m.id) return m;
+  e2ee.plainCache.set(m.id, m);
+  const all = store.json(PLAIN_CACHE_KEY, {});
+  all[m.id] = m;
+  const keys = Object.keys(all);
+  if (keys.length > PLAIN_CACHE_MAX) for (const k of keys.slice(0, keys.length - PLAIN_CACHE_MAX)) delete all[k];
+  store.set(PLAIN_CACHE_KEY, JSON.stringify(all));
+  return m;
+}
+
 let reconnectAttempt = 0;
 let reconnectTimer = null;
 let manualClose = false;
@@ -262,6 +290,111 @@ function paintAvatar(el, id, url) {
 
 const nameOf = (id, fallback) => people[id]?.name || fallback || '对方';
 const avatarOf = (id) => people[id]?.avatar || '';
+
+// ================= 2b. 端到端加密 =================
+// 加密模块的实例挂在 window.LCCrypto, 密钥存 IndexedDB; 这一层只负责协议编排。
+async function e2eeInit() {
+  if (!window.LCCrypto || !window.LCCrypto.supported) {
+    e2ee.error = '当前浏览器不支持加密，聊天内容将无法得到端到端保护';
+    return;
+  }
+  try {
+    e2ee.enc = window.LCCrypto;
+    await e2ee.enc.init();
+    e2ee.ready = true;
+    e2ee.busy.clear();
+    e2ee.sessions.clear();
+    const saved = store.json(PLAIN_CACHE_KEY, null);
+    if (saved && typeof saved === 'object' && !Array.isArray(saved)) {
+      for (const [id, plain] of Object.entries(saved)) e2ee.plainCache.set(id, plain);
+    }
+    await e2eePublishBundle();
+    refreshE2eeUI().catch(() => {});
+  } catch (e) {
+    console.error('[e2ee] 初始化失败', e);
+    e2ee.error = '加密初始化失败：' + (e.message || '未知错误');
+    refreshE2eeUI().catch(() => {});
+  }
+}
+
+async function e2eePublishBundle() {
+  if (!e2ee.ready) return;
+  send({ type: 'e2eePublish', bundle: await e2ee.enc.bundle() });
+}
+
+// 取对方公钥(只公钥, 不建立会话; 安全码验证与发消息共用, 并发只拉一次)
+function e2eeGetBundle(peerId) {
+  if (e2ee.bundles[peerId]) return Promise.resolve(e2ee.bundles[peerId]);
+  if (e2ee.bundlePromises.has(peerId)) return e2ee.bundlePromises.get(peerId);
+  const p = new Promise((resolve, reject) => {
+    let timer = null;
+    const cleanup = () => { clearTimeout(timer); ws.removeEventListener('message', onMsg); };
+    const onMsg = (ev) => {
+      let m; try { m = JSON.parse(ev.data); } catch { return; }
+      if (m.type === 'e2eeBundle' && m.peerId === peerId) { cleanup(); resolve(m.bundle); }
+      else if (m.type === 'error' && /好友/.test(m.error || '')) { cleanup(); reject(new Error(m.error)); }
+    };
+    ws.addEventListener('message', onMsg);
+    timer = setTimeout(() => { cleanup(); reject(new Error('获取对方加密资料超时')); }, 6000);
+    send({ type: 'e2eeFetch', to: peerId });
+  }).then((b) => {
+    if (!b) throw new Error('对方还没有启用加密，请让对方打开一次聊天页');
+    e2ee.bundles[peerId] = b;
+    return b;
+  }).finally(() => e2ee.bundlePromises.delete(peerId));
+  e2ee.bundlePromises.set(peerId, p);
+  return p;
+}
+
+// 取对方公钥并建立会话(幂等, 并发只协商一次)
+async function e2eeEnsureSession(peerId) {
+  if (!e2ee.ready) throw new Error('加密尚未就绪');
+  if (e2ee.sessions.has(peerId) && await e2ee.enc.hasSess(peerId)) return;
+  if (e2ee.busy.has(peerId)) {
+    for (let i = 0; i < 40; i++) {
+      if (e2ee.sessions.has(peerId)) return;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    throw new Error('加密会话建立超时');
+  }
+  e2ee.busy.add(peerId);
+  try {
+    const b = await e2eeGetBundle(peerId);
+    e2ee.pendingInit[peerId] = await e2ee.enc.establishOutbound(peerId, b);
+    e2ee.sessions.add(peerId);
+  } finally {
+    e2ee.busy.delete(peerId);
+  }
+}
+
+// 把明文对象加密成服务端看不懂的 box
+async function e2eeBox(peerId, plain) {
+  await e2eeEnsureSession(peerId);
+  // 只有 X3DH 建立后的第一条消息需要带 init 头; 之后双方都靠棘轮推进
+  const initHdr = e2ee.pendingInit[peerId] || null;
+  let box;
+  try {
+    box = await e2ee.enc.encrypt(peerId, plain, initHdr);
+  } catch (e) {
+    // 刚收到对方首条消息、异步解密还没跑完时, 发送链尚未建立; 等队列排空再试一次
+    if (!/尚未建立加密会话/.test(e.message || '')) throw e;
+    await e2ee.chain.catch(() => {});
+    box = await e2ee.enc.encrypt(peerId, plain, initHdr);
+  }
+  if (initHdr) delete e2ee.pendingInit[peerId];
+  return box;
+}
+
+// WebSocket 收到密文后解成明文(失败返回 null)
+async function e2eeUnbox(peerId, box) {
+  if (!e2ee.ready) return null;
+  try { return await e2ee.enc.decrypt(peerId, box); }
+  catch (e) {
+    console.warn('[e2ee] 解密失败', String(e && e.name), String(e && e.message), JSON.stringify(e && e.stack || '').slice(0,200));
+    toast('这条加密消息无法解开，可能对方更换了设备');
+    return null;
+  }
+}
 
 // ================= 3. WebSocket 连接与消息分发 =================
 function wsURL() {
@@ -362,6 +495,7 @@ function handle(m) {
       paintAvatar($('settingsAvatar'), me.id, me.avatar);
       paintMomentsMe();
       applySocial(m);
+      e2eeInit(); // 登录后立即准备加密身份并发布公钥
       showView('friends');
       if (me.name) $('lobby').classList.add('hidden');
       $('app').classList.remove('hidden');
@@ -398,20 +532,34 @@ function handle(m) {
       remember(m.peer);
       peer = { ...m.peer, online: !!m.online, lastSeen: m.lastSeen || 0 };
       people[peer.id] = { ...people[peer.id], ...peer };
-      messages = m.messages || [];
       peerReadAt = m.peerReadAt || 0;
       renderChatHeader();
-      renderMessages();
       refreshPeerStatus();
+      // 历史里可能混着明文(旧版本)和密文, 逐个解开再渲染
+      const chatPeerId = m.peerId || m.peer?.id;
+      decryptHistory(chatPeerId, m.messages || []).then((list) => {
+        if (activePeerId !== chatPeerId) return; // 期间切走了, 别覆盖新会话
+        messages = list;
+        renderMessages();
+      });
       break;
 
     case 'message':
-      onMessage(m.peerId, m.message, m.self);
+      // 解密是异步的, 先挂个占位避免顺序错乱
+      decryptOne(m.peerId, m.message).then((plain) => {
+        if (plain) onMessage(m.peerId, plain, m.self);
+      });
       break;
 
     case 'messageUpdate':
       // 未接来电上挂了一条留言: 原地把那一行换成带语音的卡片
-      if (m.message && m.peerId === activePeerId) replaceMessageRow(m.message);
+      if (m.message && m.peerId === activePeerId) {
+        if (m.message.box) {
+          decryptOne(m.peerId, { ...m.message, kind: 'e2ee' }).then((plain) => {
+            replaceMessageRow({ ...plain, kind: 'call', url: m.message.url });
+          });
+        } else replaceMessageRow(m.message);
+      }
       break;
 
     case 'readReceipt':
@@ -719,6 +867,38 @@ function scrollToBottom() {
   list.scrollTop = list.scrollHeight;
 }
 
+// 一条消息: 密文解开后合并外层路由字段(id/from/at), 交给原有渲染逻辑
+async function decryptOne(peerId, m) {
+  if (!m) return null;
+  if (m.kind !== 'e2ee') return m; // 旧版本遗留的明文消息, 照常显示
+  // 刚连上服务器时消息可能比 welcome 的处理还快, 等加密身份就绪
+  for (let i = 0; i < 50 && !e2ee.ready && !e2ee.error; i++) await new Promise((r) => setTimeout(r, 100));
+  if (e2ee.plainCache.has(m.id)) return e2ee.plainCache.get(m.id);
+  // 串行执行: 棘轮状态推进不能交错
+  let result = null;
+  e2ee.chain = e2ee.chain.then(async () => {
+    if (e2ee.plainCache.has(m.id)) { result = e2ee.plainCache.get(m.id); return; }
+    const plain = await e2eeUnbox(peerId, m.box);
+    result = plain
+      ? { ...plain, id: m.id, from: m.from, fromName: m.fromName, at: m.at, enc: true }
+      : { id: m.id, from: m.from, fromName: m.fromName, at: m.at,
+          kind: 'text', text: '[加密消息无法解开 · 请对方重新发送]', enc: true };
+    e2eeRememberPlain(result);
+  }).catch((e) => { console.error('[e2ee] 解密队列出错', e); });
+  await e2ee.chain;
+  return result;
+}
+
+// 历史消息必须按序解: 棘轮是有状态的, 并发解会打乱序号
+async function decryptHistory(peerId, list) {
+  const out = [];
+  for (const m of list) {
+    const plain = await decryptOne(peerId, m);
+    if (plain) out.push(plain);
+  }
+  return out;
+}
+
 function onMessage(peerId, m, self) {
   if (!m || !m.id) return;
   remember({ id: m.from, name: m.fromName });
@@ -808,6 +988,13 @@ function renderMessage(m, isHistory = false, container = null) {
 
   const meta = document.createElement('div');
   meta.className = 'meta';
+  if (m.enc) {
+    const lk = document.createElement('span');
+    lk.className = 'msg-lock';
+    lk.innerHTML = ICON.lock;
+    lk.title = '端到端加密';
+    meta.appendChild(lk);
+  }
   if (mine) {
     const st = document.createElement('span');
     const read = isReadByPeer(m);
@@ -828,10 +1015,16 @@ function renderMessage(m, isHistory = false, container = null) {
   } else if (m.kind === 'image') {
     bubble.classList.add('image');
     const img = document.createElement('img');
-    img.src = m.url || ('data:' + (m.mime || 'image/png') + ';base64,' + (m.data || ''));
     img.alt = m.name || '图片';
     img.loading = 'lazy';
-    img.onclick = () => showImagePreview(img.src);
+    if (m.url) {
+      img.src = '';
+      decryptedMediaUrl(m).then((u) => { img.src = u; img.onclick = () => showImagePreview(u); })
+        .catch(() => { img.alt = '图片加载失败'; });
+    } else {
+      img.src = 'data:' + (m.mime || 'image/png') + ';base64,' + (m.data || '');
+      img.onclick = () => showImagePreview(img.src);
+    }
     bubble.appendChild(img);
   } else if (m.kind === 'voice') {
     // 微信风格: 气泡宽度随时长变化, 喇叭在左, 时长与未读点在气泡外
@@ -897,7 +1090,10 @@ function renderMessage(m, isHistory = false, container = null) {
     bubble.innerHTML = `<span class="f-icon">${ICON.file}</span><span class="f-name"></span>`;
     bubble.querySelector('.f-name').textContent = m.name || '文件';
     bubble.onclick = () => {
-      if (m.url) { window.open(m.url, '_blank'); return; }
+      if (m.url) {
+        decryptedMediaUrl(m).then((u) => window.open(u, '_blank')).catch(() => toast('文件解密失败'));
+        return;
+      }
       const a = document.createElement('a');
       a.href = 'data:' + (m.mime || 'application/octet-stream') + ';base64,' + m.data;
       a.download = m.name || 'file';
@@ -946,6 +1142,23 @@ function replaceMessageRow(m) {
   renderMessage(m, true, holder);
   const fresh = holder.firstElementChild;
   if (fresh) old.replaceWith(fresh);
+}
+
+// 加密图片/文件: 解出字节后生成临时 blob URL (缓存避免重复解密)
+const mediaUrlCache = new Map();
+async function decryptedMediaUrl(m) {
+  if (!m.url) return '';
+  if (!m.fileKey) return m.url; // 旧版本明文文件
+  const hit = mediaUrlCache.get(m.url);
+  if (hit) return hit.url;
+  const blob = await fetchMediaBlob(m);
+  const url = URL.createObjectURL(blob);
+  mediaUrlCache.set(m.url, { url, at: Date.now() });
+  if (mediaUrlCache.size > 30) {
+    const oldest = [...mediaUrlCache.entries()].sort((a, b) => a[1].at - b[1].at)[0];
+    if (oldest) { URL.revokeObjectURL(oldest[1].url); mediaUrlCache.delete(oldest[0]); }
+  }
+  return url;
 }
 
 function showImagePreview(src) {
@@ -1052,18 +1265,30 @@ function rememberVoiceBlob(url, blobUrl, blob) {
   }
 }
 
+// 取回文件字节; 加密文件用消息里的 fileKey/fileIv 就地解开
+async function fetchMediaBlob(m) {
+  const resp = await fetch(m.url, { cache: 'force-cache' });
+  if (!resp.ok) throw new Error('load failed');
+  let bytes = new Uint8Array(await resp.arrayBuffer());
+  if (m.fileKey && m.fileIv) {
+    if (!e2ee.ready) throw new Error('加密尚未就绪');
+    bytes = await e2ee.enc.decryptBytes(bytes, m.fileKey, m.fileIv);
+  }
+  let type = m.mime || '';
+  if (!type || type === 'application/octet-stream') type = mimeFromName(m.url) || 'application/octet-stream';
+  return new Blob([bytes], { type });
+}
+
 async function fetchVoiceBlobUrl(m) {
   if (!m.url) return '';
   const hit = voiceBlobCache.get(m.url);
   if (hit) return hit.url;
-  const resp = await fetch(m.url, { cache: 'force-cache' });
-  if (!resp.ok) throw new Error('load failed');
-  const blob = await resp.blob();
-  let type = blob.type;
+  const typed = await fetchMediaBlob(m);
+  let type = typed.type;
   if (!type || type === 'application/octet-stream') type = mimeFromName(m.url) || m.mime || 'audio/mp4';
-  const typed = type === blob.type ? blob : new Blob([blob], { type });
-  const url = URL.createObjectURL(typed);
-  rememberVoiceBlob(m.url, url, typed);
+  const finalBlob = type === typed.type ? typed : new Blob([typed], { type });
+  const url = URL.createObjectURL(finalBlob);
+  rememberVoiceBlob(m.url, url, finalBlob);
   return url;
 }
 
@@ -1619,8 +1844,7 @@ function stopRecording(sendIt = true) {
     const sendDur = real > 0 ? Math.min(dur, Math.max(1, Math.round(real))) : dur;
     toast('发送中…');
     try {
-      const url = await uploadFile(file);
-      send({ type: 'file', to: peer.id, kind: 'voice', name: file.name, url, mime: type, duration: sendDur });
+      await sendEncryptedFile('voice', file, file.name, type, sendDur);
     } catch {
       toast('语音上传失败，请重试');
     }
@@ -2325,8 +2549,10 @@ function stopNoteRecording(sendIt) {
     const sendDur = real > 0 ? Math.min(dur, Math.max(1, Math.round(real))) : dur;
     toast('发送中…');
     try {
-      const url = await uploadFile(file);
-      if (!send({ type: 'callNote', to: peerId, url, mime: type, name: file.name, duration: sendDur })) return;
+      if (!e2ee.ready) { toast(e2ee.error || '加密尚未就绪'); return; }
+      const meta = await uploadEncrypted(file, file.name);
+      const box = await e2eeBox(peerId, { kind: 'call', name: file.name, mime: type, duration: sendDur, ...meta });
+      if (!send({ type: 'e2eeNote', to: peerId, url: meta.url, box })) return;
       closeNotePrompt();
       toast('留言已发送');
     } catch {
@@ -2344,15 +2570,21 @@ function stopNoteRecording(sendIt) {
 }
 
 // ================= 9. 输入栏 / 面板 / 上传 =================
-function sendText() {
+async function sendText() {
   if (!peer) return;
   const input = $('textInput');
   const text = input.value.trim();
   if (!text) return;
-  send({ type: 'chat', to: peer.id, text });
   input.value = '';
   updateSendBtn();
   if (!voiceMode) input.focus();
+  if (!e2ee.ready) { toast(e2ee.error || '加密尚未就绪，消息未发送'); return; }
+  try {
+    const box = await e2eeBox(peer.id, { kind: 'text', text });
+    send({ type: 'e2eeSend', to: peer.id, box });
+  } catch (e) {
+    toast('加密发送失败：' + (e.message || '未知错误'));
+  }
 }
 $('sendBtn').onclick = sendText;
 
@@ -2469,6 +2701,29 @@ async function uploadFile(file) {
   return j.url;
 }
 
+// 端到端加密上传: 文件字节先用随机密钥加密, 服务器只拿到一段看不懂的二进制
+async function uploadEncrypted(blob, name) {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  const enc = await e2ee.enc.encryptBytes(bytes);
+  const sealed = new Blob([enc.ct], { type: 'application/octet-stream' });
+  const url = await uploadFile(new File([sealed], 'blob.bin', { type: 'application/octet-stream' }));
+  return { url, fileKey: enc.key, fileIv: enc.iv };
+}
+
+async function sendEncryptedFile(kind, blob, name, mime, duration) {
+  if (!peer || !e2ee.ready) { toast(e2ee.error || '加密尚未就绪'); return; }
+  try {
+    const meta = await uploadEncrypted(blob, name);
+    const plain = { kind, name, mime, ...meta };
+    if (duration) plain.duration = duration;
+    const box = await e2eeBox(peer.id, plain);
+    send({ type: 'e2eeSend', to: peer.id, box, url: meta.url });
+  } catch (e) {
+    console.error('[e2ee] 文件加密发送失败', e);
+    toast('加密发送失败，请重试');
+  }
+}
+
 async function readAndSend(file, kind) {
   if (!file || !peer) return;
   if (file.size > 8 * 1024 * 1024) return toast('文件不能超过 8MB');
@@ -2476,8 +2731,7 @@ async function readAndSend(file, kind) {
   try {
     let toUpload = file;
     if (kind === 'image' && file.type.startsWith('image/')) toUpload = await compressImage(file);
-    const url = await uploadFile(toUpload);
-    send({ type: 'file', to: peer.id, kind, name: file.name, url, mime: toUpload.type || 'application/octet-stream' });
+    await sendEncryptedFile(kind, toUpload, file.name, toUpload.type || 'application/octet-stream');
   } catch {
     toast('上传失败');
   }
@@ -3153,6 +3407,92 @@ function applySiteUI() {
   $('siteSub').textContent = canonicalUrl ? canonicalUrl.replace(/^https?:\/\//, '') : location.host;
   updateNotifyUI();
 }
+// ---------- 端到端加密 / 安全码 ----------
+let e2eeSafetyCode = '';
+let e2eeFingerprintText = '';
+
+async function refreshE2eeUI() {
+  const chip = $('e2eeBtn');
+  chip.classList.toggle('on', e2ee.ready);
+  chip.classList.toggle('off', !e2ee.ready && !!e2ee.error);
+  $('e2eeBtnText').textContent = e2ee.ready ? '加密' : (e2ee.error ? '未加密' : '准备中');
+  $('e2eeState').textContent = e2ee.ready ? '端到端加密已开启' : (e2ee.error ? '加密不可用' : '正在准备加密…');
+  $('e2eeStateSub').textContent = e2ee.error || '每条消息在发送前就已加密，服务器只保存密文';
+  if (!e2ee.ready) return;
+  try {
+    const b = await e2ee.enc.bundle();
+    const h = new Uint8Array(await crypto.subtle.digest('SHA-256', e2ee.enc.b64d(b.ik)));
+    e2eeFingerprintText = Array.from(h.slice(0, 8), (x) => x.toString(16).padStart(2, '0'))
+      .join('').toUpperCase().match(/.{1,4}/g).join(' ');
+    if (!$('e2eeFingerprint').textContent || $('e2eeFingerprint').textContent.startsWith('----')) {
+      $('e2eeFingerprint').textContent = e2eeFingerprintText;
+    }
+  } catch (_) { /* 指纹只是提示, 不影响收发 */ }
+}
+
+async function openE2eeSheet() {
+  $('e2eeOverlay').classList.remove('hidden');
+  e2eeSafetyCode = '';
+  await refreshE2eeUI();
+  const pid = activePeerId;
+  if (!pid || !e2ee.ready) { $('e2eePeerGroup').classList.add('hidden'); return; }
+  $('e2eePeerGroup').classList.remove('hidden');
+  $('e2eePeerName').textContent = peer?.name || nameOf(pid);
+  $('e2eeCode').textContent = '正在获取…';
+  try {
+    const [mine, theirs] = await Promise.all([e2ee.enc.bundle(), e2eeGetBundle(pid)]);
+    e2eeSafetyCode = await e2ee.enc.safetyNumber(mine, theirs);
+    $('e2eeCode').textContent = e2eeSafetyCode;
+  } catch (e) { $('e2eeCode').textContent = e.message || '获取失败'; }
+}
+function closeE2eeSheet() { $('e2eeOverlay').classList.add('hidden'); }
+$('e2eeBtn').onclick = openE2eeSheet;
+$('e2eeClose').onclick = closeE2eeSheet;
+$('e2eeOverlay').addEventListener('click', (e) => { if (e.target === $('e2eeOverlay')) closeE2eeSheet(); });
+$('e2eeCopyBtn').onclick = async () => {
+  if (!e2eeSafetyCode) return toast('安全码还没准备好');
+  try { await navigator.clipboard.writeText(e2eeSafetyCode); toast('安全码已复制'); }
+  catch { toast(e2eeSafetyCode); }
+};
+$('e2eeFpCopyBtn').onclick = async () => {
+  if (!e2eeFingerprintText) return toast('指纹还没准备好');
+  try { await navigator.clipboard.writeText(e2eeFingerprintText); toast('指纹已复制'); }
+  catch { toast(e2eeFingerprintText); }
+};
+$('e2eeExportBtn').onclick = async () => {
+  if (!e2ee.ready) return toast('加密尚未就绪');
+  const pass = prompt('设置备份口令（至少 8 位，遗失后无法找回）');
+  if (!pass) return;
+  if (pass.length < 8) return toast('口令至少 8 位');
+  try {
+    const text = await e2ee.enc.backup(pass);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));
+    a.download = `lovechat-keys-${me ? me.id : 'backup'}-${new Date().toISOString().slice(0, 10)}.txt`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+    toast('备份已导出，请妥善保管');
+  } catch (e) { toast('导出失败：' + (e.message || '未知错误')); }
+};
+$('e2eeImportBtn').onclick = () => $('e2eeImportPicker').click();
+$('e2eeImportPicker').addEventListener('change', async (e) => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  const pass = prompt('输入备份口令');
+  if (!pass) return;
+  try {
+    await e2ee.enc.restore(pass, await f.text());
+    store.del(PLAIN_CACHE_KEY);
+    e2ee.plainCache.clear();
+    e2ee.bundles = {}; e2ee.sessions.clear(); e2ee.pendingInit = {};
+    await e2eePublishBundle();
+    await refreshE2eeUI();
+    toast('密钥已恢复，请重新打开聊天');
+    closeE2eeSheet();
+  } catch (err) { toast(err.message || '导入失败'); }
+});
+
 $('secureGo').onclick = () => { if (canonicalUrl) location.replace(canonicalUrl); };
 $('siteCopyBtn').onclick = async () => {
   const url = canonicalUrl || location.href;

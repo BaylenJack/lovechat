@@ -664,7 +664,8 @@ test('在线状态: 好友项带 lastSeen, 对方下线后更新', async () => {
   const wa = await a.connect(token('alpha'), '小A');
   const wb = await b.connect(token('beta'), '小B');
 
-  const s1 = await a.waitFor('socialUpdate', (m) => (m.friends || []).some((f) => f.id === wb.me.id));
+  // 连上时可能还有「B 尚未上线」的旧推送在队列里, 必须等到明确报在线的那条
+  const s1 = await a.waitFor('socialUpdate', (m) => (m.friends || []).some((f) => f.id === wb.me.id && f.online === true));
   const f1 = s1.friends.find((x) => x.id === wb.me.id);
   assert.equal(f1.online, true);
   assert.ok(f1.lastSeen > 0, '好友项应带最近在线时间');
@@ -760,4 +761,101 @@ test('未接来电留言: 非好友 / 非法地址被拒绝, 时长封顶 60 秒
   assert.ok(wc.me.id);
 
   a.close(); b.close(); c.close();
+});
+
+// ---- 端到端加密协议: 服务端只是密文搬运工 ----
+test('E2EE: 公钥包发布/获取仅限好友, 密文原样转发且推送与预览不含明文', async () => {
+  const a = new Client('A'), b = new Client('B'), c = new Client('C');
+  const wa = await a.connect(token('e2ee-a'), '加密A');
+  const wb = await b.connect(token('e2ee-b'), '加密B');
+  const wc = await c.connect(token('e2ee-c'), '路人C');
+  await ensureFriends(a, b, wa, wb);
+
+  const bundleA = {
+    v: 1, curve: 'X25519',
+    ik: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=',
+    signPub: 'BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=',
+    spk: { id: 'spk1', pub: 'CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC=', sig: 'DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD=' },
+  };
+
+  a.clear();
+  a.send({ type: 'e2eePublish', bundle: bundleA });
+  await a.waitFor('e2eePublished');
+
+  // 好友能拿到公钥包
+  b.clear();
+  b.send({ type: 'e2eeFetch', to: wa.me.id });
+  const got = await b.waitFor('e2eeBundle');
+  assert.equal(got.bundle.ik, bundleA.ik);
+  assert.equal(got.bundle.spk.sig, bundleA.spk.sig);
+
+  // 非好友拿不到
+  c.clear();
+  c.send({ type: 'e2eeFetch', to: wa.me.id });
+  const err = await c.waitFor('error');
+  assert.match(err.error, /好友/);
+
+  // 密文原样转发: 服务端看不懂也不改一个字节
+  const box = {
+    v: 1,
+    header: { v: 1, dh: 'EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE=', pn: 0, n: 0,
+      init: { ik: bundleA.ik, ek: 'FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF=', spkId: 'spk1' } },
+    ct: 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==',
+  };
+  b.clear(); a.clear();
+  a.send({ type: 'e2eeSend', to: wb.me.id, box });
+  const delivered = await b.waitFor('message', (m) => m.message.kind === 'e2ee');
+  assert.equal(delivered.message.box.ct, box.ct, '密文必须逐字节转发');
+  assert.equal(delivered.message.box.header.dh, box.header.dh);
+  assert.equal(JSON.stringify(delivered.message).includes('明文'), false);
+
+  // 好友列表预览只显示「加密消息」, 不泄露内容
+  const social = await b.waitFor('socialUpdate', (m) => m.friends.some((f) => f.id === wa.me.id && f.last?.kind === 'e2ee'));
+  const friend = social.friends.find((f) => f.id === wa.me.id);
+  assert.equal(friend.last.text, '[加密消息]');
+  assert.equal(JSON.stringify(friend).includes('明文'), false);
+
+  // 打开历史拿到的仍是同一份密文
+  b.clear();
+  b.send({ type: 'openChat', peerId: wa.me.id });
+  const opened = await b.waitFor('chatOpened');
+  const last = opened.messages[opened.messages.length - 1];
+  assert.equal(last.kind, 'e2ee');
+  assert.equal(last.box.ct, box.ct);
+
+  a.close(); b.close(); c.close();
+});
+
+test('E2EE: 非法公钥包与畸形密文被拒绝', async () => {
+  const a = new Client('A'), b = new Client('B');
+  const wa = await a.connect(token('bad-a'), '甲');
+  const wb = await b.connect(token('bad-b'), '乙');
+  await ensureFriends(a, b, wa, wb);
+
+  a.clear();
+  a.send({ type: 'e2eePublish', bundle: { v: 1, curve: 'X25519', ik: 'x' } });
+  let e = await a.waitFor('error');
+  assert.match(e.error, /公钥格式/);
+
+  a.clear();
+  a.send({ type: 'e2eePublish', bundle: {
+    v: 1, curve: 'X25519', ik: 'not base64!!', signPub: 'AA==',
+    spk: { id: 'spk1', pub: 'AA==', sig: 'AA==' },
+  } });
+  e = await a.waitFor('error');
+  assert.match(e.error, /非法字符/);
+
+  a.clear();
+  a.send({ type: 'e2eeSend', to: wb.me.id, box: { v: 1, header: {}, ct: '!!!' } });
+  e = await a.waitFor('error');
+  assert.match(e.error, /格式不合法/);
+
+  a.clear();
+  a.send({ type: 'e2eeSend', to: wb.me.id, box: {
+    v: 1, header: { v: 1, dh: 'AA==', pn: 0, n: 0, init: { ik: 'x' } }, ct: 'AA==',
+  } });
+  e = await a.waitFor('error');
+  assert.match(e.error, /初始化数据/);
+
+  a.close(); b.close();
 });
